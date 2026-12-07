@@ -1,0 +1,35 @@
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Variáveis de ambiente e credenciais
+.env
+.env.*
+!.env.example
+
+# Sessões de navegador
+kakajotta_auto/
+
+# Bancos de dados
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Backups
+backups/
+*.bak
+*.backup
+
+# Logs e testes
+*.log
+.pytest_cache/
+.coverage
+
+# IDE
+.vscode/
+.idea/
