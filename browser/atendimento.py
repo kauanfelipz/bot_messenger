@@ -34,6 +34,7 @@ SELETOR_COMPOSER = 'div[role="textbox"][contenteditable="true"]'
 PREFIXO_COMPOSER = "Escrever para "
 INTERVALO_POLL_SEGUNDOS = 2
 LIMITE_HISTORICO_INICIAL = 40
+ATRASO_DIGITACAO_MS = 65  # efeito visual de digitação sequencial, em ritmo fixo
 
 
 @dataclass(frozen=True)
@@ -177,7 +178,11 @@ def enviar_com_confirmacao(pagina, conversa_id: str, mensagem_cliente: str, resp
         return False
 
     composer = pagina.locator(SELETOR_COMPOSER).first
-    composer.fill(resposta)
+    composer.click()
+    composer.fill("")
+    # Escreve caractere por caractere em ritmo fixo. Não usa variação aleatória
+    # nem tenta contornar mecanismos de detecção da plataforma.
+    composer.press_sequentially(resposta, delay=ATRASO_DIGITACAO_MS)
     composer.press("Enter")
     pagina.wait_for_timeout(1200)
 
