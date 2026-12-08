@@ -1,0 +1,237 @@
+import unittest
+from unittest.mock import patch
+
+from ai.assistant import (
+    _produtos_relevantes,
+    _resposta_catalogo_direta,
+    _resposta_fora_do_escopo,
+    gerar_resposta,
+)
+
+
+class FakeModels:
+    def generate_content(self, **kwargs):
+        self.last_call = kwargs
+
+        class Response:
+            text = "Resposta segura"
+
+        return Response()
+
+
+class FakeClient:
+    def __init__(self):
+        self.models = FakeModels()
+
+
+class RespostaTruncada:
+    text = "Catalog:** 8 items"
+
+    class Candidate:
+        finish_reason = "STOP"
+
+    candidates = [Candidate()]
+
+
+class FakeModelsTruncados:
+    def generate_content(self, **kwargs):
+        class Response(RespostaTruncada):
+            pass
+
+        return Response()
+
+
+class FakeClientTruncado:
+    def __init__(self):
+        self.models = FakeModelsTruncados()
+
+
+class FakeModelsRecusando:
+    def generate_content(self, **kwargs):
+        class Response:
+            text = "Olá! Não consegui identificar a qual produto você se refere."
+            candidates = []
+
+        return Response()
+
+
+class FakeClientRecusando:
+    def __init__(self):
+        self.models = FakeModelsRecusando()
+
+
+class AITestCase(unittest.TestCase):
+    def test_gerador_pode_ser_testado_sem_chave_real(self):
+        fake = FakeClient()
+        with patch(
+            "ai.assistant.listar_catalogo",
+            return_value=[
+                {
+                    "id": 1,
+                    "nome": "Produto",
+                    "categoria": "geral",
+                    "descricao": "Descrição",
+                    "condicao": "novo",
+                    "preco": 10,
+                    "preco_minimo": 5,
+                    "estoque": 1,
+                    "garantia": None,
+                    "pagamento": None,
+                    "entrega": None,
+                }
+            ],
+        ):
+            resposta = gerar_resposta("Qual o preço?", [], titulo_anuncio="TS400", cliente=fake)
+        self.assertEqual(resposta, "Resposta segura")
+        conteudo = fake.models.last_call["contents"]
+        self.assertIn("Qual o preço?", conteudo)
+        self.assertIn("TS400", conteudo)
+        self.assertNotIn('"preco_minimo"', conteudo)
+
+    def test_fallback_consulta_catalogo_para_pergunta_de_preco(self):
+        fake = FakeClientTruncado()
+        with patch(
+            "ai.assistant.listar_catalogo",
+            return_value=[
+                {
+                    "id": 1,
+                    "nome": "TS400 X4",
+                    "categoria": "som",
+                    "descricao": "Amplificador",
+                    "condicao": "novo",
+                    "preco": 219,
+                    "preco_minimo": 100,
+                    "estoque": 2,
+                    "garantia": None,
+                    "pagamento": None,
+                    "entrega": None,
+                }
+            ],
+        ):
+            resposta = gerar_resposta(
+                "Qual o valor?",
+                [],
+                titulo_anuncio="TS400",
+                cliente=fake,
+            )
+        self.assertIn("219,00", resposta)
+
+    def test_titulo_limita_contexto_a_um_unico_produto(self):
+        produtos = [
+            {
+                "id": 1, "nome": "Ts400x4 Taramps", "categoria": "som",
+                "descricao": "Amplificador", "condicao": "novo", "preco": 219,
+                "estoque": 2,
+            },
+            {
+                "id": 2, "nome": "Fonte 650W Husky", "categoria": "pc",
+                "descricao": "Fonte", "condicao": "novo", "preco": 297,
+                "estoque": 1,
+            },
+        ]
+        resultado = _produtos_relevantes(produtos, "qual o valor?", "TS400X4")
+        self.assertEqual(len(resultado), 1)
+        self.assertEqual(resultado[0]["nome"], "Ts400x4 Taramps")
+
+    def test_titulo_de_colecao_mantem_apenas_modelos_do_escopo(self):
+        produtos = [
+            {
+                "id": 1, "nome": "Ts400x4 Taramps", "categoria": "Amplificador",
+                "descricao": "Amplificador", "condicao": "novo", "preco": 219,
+                "estoque": 2,
+            },
+            {
+                "id": 2, "nome": "Ts400x4 Taramps", "categoria": "Amplificador",
+                "descricao": "Duplicado", "condicao": "novo", "preco": 170,
+                "estoque": 1,
+            },
+            {
+                "id": 3, "nome": "DS800x4 Taramps", "categoria": "Amplificador",
+                "descricao": "Amplificador", "condicao": "novo", "preco": 350,
+                "estoque": 1,
+            },
+            {
+                "id": 4, "nome": "Fonte 650W Husky", "categoria": "PC",
+                "descricao": "Fonte", "condicao": "novo", "preco": 297,
+                "estoque": 1,
+            },
+        ]
+        resultado = _produtos_relevantes(produtos, "Quais produtos?", "Amplificador Taramps")
+        self.assertEqual([produto["nome"] for produto in resultado], [
+            "Ts400x4 Taramps", "DS800x4 Taramps"
+        ])
+
+    def test_disponibilidade_vem_diretamente_do_banco(self):
+        resposta = _resposta_catalogo_direta(
+            "Oi, esse item está disponível?",
+            [{"nome": "DS800x4 Taramps", "preco": 350, "estoque": 2}],
+        )
+        self.assertEqual(resposta, "Sim, DS800x4 Taramps: disponível.")
+
+    def test_anuncio_agrupado_lista_modelos_diretamente(self):
+        resposta = _resposta_catalogo_direta(
+            "Quais produtos vocês têm?",
+            [
+                {"nome": "DS800x4 Taramps", "preco": 350, "estoque": 2},
+                {"nome": "Ts400x4 Taramps", "preco": 170, "estoque": 2},
+            ],
+        )
+        self.assertIn("DS800x4 Taramps", resposta)
+        self.assertIn("Ts400x4 Taramps", resposta)
+        self.assertIn("Qual modelo", resposta)
+
+    def test_menor_preco_usa_valor_de_negociacao_sem_ir_para_ia(self):
+        resposta = _resposta_catalogo_direta(
+            "Qual o menor preço vc faz nele?",
+            [{
+                "nome": "Ryzen 5 5500",
+                "preco": 597,
+                "preco_minimo": 550,
+                "estoque": 1,
+            }],
+        )
+        self.assertEqual(
+            resposta,
+            "O melhor valor que consigo fazer no Ryzen 5 5500 é R$ 550,00.",
+        )
+
+    def test_rejeita_fuga_da_ia_e_responde_disponibilidade_do_banco(self):
+        fake = FakeClientRecusando()
+        with patch(
+            "ai.assistant.listar_catalogo",
+            return_value=[
+                {
+                    "id": 1,
+                    "nome": "DS800x4 Taramps",
+                    "categoria": "Amplificador",
+                    "descricao": "Amplificador",
+                    "condicao": "novo",
+                    "preco": 350,
+                    "preco_minimo": 300,
+                    "estoque": 2,
+                    "garantia": None,
+                    "pagamento": None,
+                    "entrega": None,
+                }
+            ],
+        ):
+            resposta = gerar_resposta(
+                "Oi, esse item está disponível?",
+                [],
+                titulo_anuncio="Amplificador DS800x4",
+                cliente=fake,
+            )
+        self.assertEqual(resposta, "Sim, DS800x4 Taramps: disponível.")
+
+    def test_detecta_resposta_fora_do_anuncio(self):
+        permitido = [{"nome": "DS800x4 Taramps"}]
+        catalogo = permitido + [{"nome": "Fonte 650W Husky"}]
+        self.assertTrue(
+            _resposta_fora_do_escopo(
+                "Também temos a Fonte 650W Husky.", permitido, catalogo
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
