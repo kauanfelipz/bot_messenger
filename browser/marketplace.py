@@ -6,6 +6,7 @@ Ela deve permanecer no .gitignore (não enviar cookies/sessão ao GitHub).
 
 from pathlib import Path
 from typing import Tuple
+from random import uniform, randint
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
@@ -14,8 +15,7 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 RAIZ_PROJETO = Path(__file__).resolve().parents[1]
 PASTA_PERFIL = RAIZ_PROJETO / "kakajotta_auto"
 URL_MARKETPLACE = "https://www.messenger.com/marketplace"
-TIMEOUT_PADRAO_MS = 60_000
-
+TIMEOUT_PADRAO_MS = randint(60_000, 100_000)
 
 def iniciar_sessao_marketplace(
     *, headless: bool = False, timeout_ms: int = TIMEOUT_PADRAO_MS

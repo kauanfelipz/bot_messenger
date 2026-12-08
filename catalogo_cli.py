@@ -1,4 +1,3 @@
-
 from products.catalog import (
     adicionar_produto,
     listar_catalogo,
@@ -8,31 +7,123 @@ from products.catalog import (
     excluir_produto,
     listar_excluidos,
     recuperar_produto,
-    formatar_preco
+    formatar_preco,
+)
+from products.research import (
+    PesquisaProdutoError,
+    pesquisar_produto_online,
+    salvar_fontes_produto,
+    obter_fontes_produto,
 )
 
 
-def cadastrar():
-    print("\n--- CADASTRO DE PRODUTO ---")
+def _ler_preco(rotulo):
+    while True:
+        texto = input(rotulo).strip().replace("R$", "").replace(" ", "")
+        try:
+            valor = float(texto.replace(".", "").replace(",", "."))
+            if valor < 0:
+                raise ValueError
+            return valor
+        except ValueError:
+            print("Informe um valor válido, por exemplo: 249,90")
 
-    nome = input("Nome: ").strip()
-    categoria = input("Categoria: ").strip()
-    descricao = input("Descrição: ").strip()
 
-    condicao_opcao = input("Condição (1-Novo / 2-Usado): ").strip()
+def _mostrar_pesquisa(dados):
+    print("\n--- RESULTADO DA PESQUISA ---")
+    print(f"Correspondência: {dados['correspondencia']}")
+    if dados.get("provedor_pesquisa"):
+        print(f"Busca realizada por: {dados['provedor_pesquisa']}")
+    print(f"Nome: {dados['nome'] or 'Não identificado'}")
+    print(f"Marca: {dados['marca'] or 'Não identificada'}")
+    print(f"Categoria: {dados['categoria'] or 'Não identificada'}")
+    print(f"\nDescrição sugerida:\n{dados['descricao'] or 'Não disponível'}")
 
-    if condicao_opcao not in ("1", "2"):
-        print("Opção inválida.")
+    especificacoes = dados.get("especificacoes") or []
+    if especificacoes:
+        print("\nEspecificações confirmadas:")
+        for item in especificacoes:
+            print(f"  • {item}")
+
+    if dados.get("observacoes"):
+        print(f"\nObservações: {dados['observacoes']}")
+
+    alternativas = dados.get("modelos_alternativos") or []
+    if alternativas:
+        print("\nModelos que podem corresponder ao termo:")
+        for item in alternativas:
+            if isinstance(item, dict):
+                print(f"  • {item.get('nome', 'Modelo')}: {item.get('diferenca', '')}")
+            else:
+                print(f"  • {item}")
+
+    print("\nFontes consultadas:")
+    for fonte in dados.get("fontes", []):
+        print(f"  • {fonte.get('titulo') or 'Fonte'}: {fonte.get('url')}")
+    if not dados.get("fontes"):
+        print("  Nenhum link verificável foi retornado.")
+
+
+def cadastrar_pesquisando():
+    print("\n--- CADASTRO INTELIGENTE DE PRODUTO ---")
+    termo = input("Marca e modelo (ex.: Pioneer DEH-3UB): ").strip()
+    if not termo:
+        print("Informe o modelo do produto.")
         return
 
+    print("\nPesquisando na internet com buscadores públicos gratuitos + Gemini...")
+    try:
+        dados = pesquisar_produto_online(termo)
+    except (PesquisaProdutoError, ValueError) as erro:
+        print(f"Não foi possível pesquisar o produto: {erro}")
+        return
+
+    _mostrar_pesquisa(dados)
+
+    if dados["correspondencia"] == "nao_encontrada":
+        print("\nNão foi possível identificar o modelo com segurança. Produto não cadastrado.")
+        return
+
+    if dados["correspondencia"] == "ambigua":
+        print("\nO termo retornou modelos possivelmente diferentes. Refine a busca e tente novamente.")
+        return
+
+    if not dados.get("fontes"):
+        print("\nSem fontes verificáveis. Cadastro automático bloqueado.")
+        return
+
+    confirmar = input("\nOs dados correspondem ao produto que você tem? [S/n]: ").strip().lower()
+    if confirmar not in ("", "s", "sim"):
+        print("Cadastro cancelado.")
+        return
+
+    nome = input(f"Nome [{dados['nome']}], ENTER mantém: ").strip() or dados["nome"]
+    categoria = input(f"Categoria [{dados['categoria']}], ENTER mantém: ").strip() or dados["categoria"]
+    descricao_padrao = dados["descricao"]
+    if dados.get("especificacoes"):
+        descricao_padrao += "\n\nEspecificações: " + "; ".join(dados["especificacoes"])
+    descricao = input("Descrição [ENTER mantém a descrição pesquisada]: ").strip() or descricao_padrao
+
+    condicao_opcao = input("Condição (1-Novo / 2-Usado): ").strip()
+    if condicao_opcao not in ("1", "2"):
+        print("Opção inválida. Cadastro cancelado.")
+        return
     condicao = "novo" if condicao_opcao == "1" else "usado"
 
-    preco = float(input("Preço: R$ ").replace(",", "."))
-
+    preco = _ler_preco("Preço de venda: R$ ")
     minimo = input("Preço mínimo interno (ENTER para ignorar): ").strip()
-    preco_minimo = float(minimo.replace(",", ".")) if minimo else None
+    preco_minimo = float(minimo.replace(".", "").replace(",", ".")) if minimo else None
+    if preco_minimo is not None and (preco_minimo < 0 or preco_minimo > preco):
+        print("Preço mínimo inválido: ele deve ser positivo e não pode superar o preço de venda.")
+        return
 
-    estoque = int(input("Estoque: "))
+    try:
+        estoque = int(input("Estoque: ").strip())
+        if estoque < 0:
+            raise ValueError
+    except ValueError:
+        print("Estoque inválido. Cadastro cancelado.")
+        return
 
     garantia = input("Garantia: ").strip()
     pagamento = input("Pagamento: ").strip()
@@ -48,24 +139,135 @@ def cadastrar():
         estoque=estoque,
         garantia=garantia,
         pagamento=pagamento,
-        entrega=entrega
+        entrega=entrega,
     )
+
+    try:
+        salvar_fontes_produto(produto_id, dados["fontes"])
+    except Exception as erro:
+        print(f"Produto cadastrado, mas não consegui salvar os links das fontes: {erro}")
+        print("Guarde os links exibidos acima para referência.")
 
     print(f"\nProduto cadastrado! ID: {produto_id}")
 
 
+
+def atualizar_descricao_pesquisando():
+    """Pesquisa novamente um produto existente e atualiza somente sua descrição."""
+    print("\n--- ATUALIZAR DESCRIÇÃO COM PESQUISA ---")
+    try:
+        produto_id = int(input("ID do produto: ").strip())
+    except ValueError:
+        print("ID inválido.")
+        return
+
+    produto = obter_detalhes(produto_id)
+    if not produto:
+        print("Produto não encontrado.")
+        return
+
+    termo_padrao = produto.get("nome", "")
+    termo = input(f"Marca/modelo para pesquisar [{termo_padrao}]: ").strip() or termo_padrao
+    print("\nPesquisando em buscadores públicos gratuitos...")
+
+    try:
+        dados = pesquisar_produto_online(termo)
+    except (PesquisaProdutoError, ValueError) as erro:
+        print(f"Não foi possível pesquisar o produto: {erro}")
+        return
+
+    _mostrar_pesquisa(dados)
+    if dados["correspondencia"] != "confirmada":
+        print("\nNão houve correspondência suficientemente segura. Produto mantido sem alterações.")
+        return
+    if not dados.get("fontes"):
+        print("\nNão há fontes verificáveis. Produto mantido sem alterações.")
+        return
+
+    confirmar = input("\nA pesquisa corresponde a este produto? Atualizar somente a descrição? [S/n]: ").strip().lower()
+    if confirmar not in ("", "s", "sim"):
+        print("Atualização cancelada.")
+        return
+
+    descricao_sugerida = dados["descricao"]
+    if dados.get("especificacoes"):
+        descricao_sugerida += "\n\nEspecificações: " + "; ".join(dados["especificacoes"])
+    descricao = input("Descrição [ENTER usa a sugestão]: ").strip() or descricao_sugerida
+
+    # Preserva explicitamente os dados comerciais e a identificação existentes.
+    sucesso = editar_produto(
+        produto_id,
+        nome=produto["nome"],
+        categoria=produto.get("categoria"),
+        descricao=descricao,
+        condicao=produto["condicao"],
+        preco=produto["preco"],
+        preco_minimo=produto.get("preco_minimo"),
+        estoque=produto["estoque"],
+        garantia=produto.get("garantia"),
+        pagamento=produto.get("pagamento"),
+        entrega=produto.get("entrega"),
+    )
+
+    if not sucesso:
+        print("Não foi possível atualizar a descrição.")
+        return
+
+    try:
+        salvar_fontes_produto(produto_id, dados["fontes"])
+    except Exception as erro:
+        print(f"Descrição atualizada, mas não consegui salvar as fontes: {erro}")
+        return
+
+    print("Descrição atualizada! Preço, estoque, condição e demais dados comerciais foram preservados.")
+
+
+def cadastrar_manual():
+    """Mantém a possibilidade de cadastrar sem pesquisa online."""
+    print("\n--- CADASTRO MANUAL DE PRODUTO ---")
+    nome = input("Nome: ").strip()
+    categoria = input("Categoria: ").strip()
+    descricao = input("Descrição: ").strip()
+
+    condicao_opcao = input("Condição (1-Novo / 2-Usado): ").strip()
+    if condicao_opcao not in ("1", "2"):
+        print("Opção inválida.")
+        return
+    condicao = "novo" if condicao_opcao == "1" else "usado"
+
+    preco = _ler_preco("Preço: R$ ")
+    minimo = input("Preço mínimo interno (ENTER para ignorar): ").strip()
+    preco_minimo = float(minimo.replace(".", "").replace(",", ".")) if minimo else None
+    estoque = int(input("Estoque: "))
+    garantia = input("Garantia: ").strip()
+    pagamento = input("Pagamento: ").strip()
+    entrega = input("Entrega/retirada: ").strip()
+
+    produto_id = adicionar_produto(
+        nome=nome,
+        categoria=categoria,
+        descricao=descricao,
+        condicao=condicao,
+        preco=preco,
+        preco_minimo=preco_minimo,
+        estoque=estoque,
+        garantia=garantia,
+        pagamento=pagamento,
+        entrega=entrega,
+    )
+    print(f"\nProduto cadastrado! ID: {produto_id}")
+
+
 def listar():
-    produtos = listar_catalogo()
-
+    produtos = [dict(p) for p in listar_catalogo()]
     print("\n--- PRODUTOS ATIVOS ---")
-
     if not produtos:
         print("Nenhum produto cadastrado.")
         return
-
     for p in produtos:
         print(
             f"\nID: {p['id']} | {p['nome']}"
+            f"\nCategoria: {p.get('categoria') or 'Não informada'}"
             f"\nCondição: {p['condicao']}"
             f"\nPreço: {formatar_preco(p['preco'])}"
             f"\nEstoque: {p['estoque']}"
@@ -75,85 +277,73 @@ def listar():
 def pesquisar():
     termo = input("\nNome do produto: ").strip()
     produtos = pesquisar_catalogo(termo)
-
     if not produtos:
         print("Nenhum produto encontrado.")
         return
-
     for p in produtos:
         print(f"\nID: {p['id']} - {p['nome']}")
         print(f"Preço: {formatar_preco(p['preco'])}")
         print(f"Descrição: {p['descricao']}")
+        try:
+            fontes = obter_fontes_produto(p["id"])
+        except Exception:
+            fontes = []
+        if fontes:
+            print("Fontes da descrição:")
+            for fonte in fontes:
+                print(f"  • {fonte['titulo']}: {fonte['url']}")
 
 
 def pedir_texto(rotulo, atual, obrigatorio=False):
-    entrada = input(
-        f"{rotulo} [{atual or 'vazio'}] (ENTER mantém, - limpa): "
-    ).strip()
-
+    entrada = input(f"{rotulo} [{atual or 'vazio'}] (ENTER mantém, - limpa): ").strip()
     if entrada == "":
         return atual
-
     if entrada == "-":
         if obrigatorio:
             print("Campo obrigatório. Mantendo valor atual.")
             return atual
         return None
-
     return entrada
 
 
 def pedir_numero(rotulo, atual):
     entrada = input(f"{rotulo} [{atual}]: ").strip()
-
     if not entrada:
         return atual
-
-    return float(entrada.replace(",", "."))
+    return float(entrada.replace(".", "").replace(",", "."))
 
 
 def editar():
     print("\n--- EDITAR PRODUTO ---")
-
     produto_id = int(input("ID do produto: "))
     p = obter_detalhes(produto_id)
-
     if not p:
         print("Produto não encontrado.")
         return
 
     print(f"\nEditando: {p['nome']}")
     print("Pressione ENTER para manter cada informação.")
-
     nome = pedir_texto("Nome", p["nome"], True)
     categoria = pedir_texto("Categoria", p["categoria"])
     descricao = pedir_texto("Descrição", p["descricao"], True)
-
-    condicao_atual = p["condicao"]
-    condicao = input(
-        f"Condição (novo/usado) [{condicao_atual}]: "
-    ).strip().lower()
-
-    if not condicao:
-        condicao = condicao_atual
-
+    condicao = input(f"Condição (novo/usado) [{p['condicao']}]: ").strip().lower() or p["condicao"]
+    if condicao not in ("novo", "usado"):
+        print("Condição inválida.")
+        return
     preco = pedir_numero("Preço", p["preco"])
 
     minimo_atual = p["preco_minimo"]
     minimo_texto = input(
-        f"Preço mínimo [{minimo_atual if minimo_atual is not None else 'não definido'}] "
-        "(ENTER mantém, - remove): "
+        f"Preço mínimo [{minimo_atual if minimo_atual is not None else 'não definido'}] (ENTER mantém, - remove): "
     ).strip()
-
     if minimo_texto == "-":
         preco_minimo = None
     elif minimo_texto:
-        preco_minimo = float(minimo_texto.replace(",", "."))
+        preco_minimo = float(minimo_texto.replace(".", "").replace(",", "."))
     else:
         preco_minimo = minimo_atual
 
     estoque = int(pedir_numero("Estoque", p["estoque"]))
-
     garantia = pedir_texto("Garantia", p["garantia"])
     pagamento = pedir_texto("Pagamento", p["pagamento"])
     entrega = pedir_texto("Entrega", p["entrega"])
@@ -169,52 +359,35 @@ def editar():
         estoque=estoque,
         garantia=garantia,
         pagamento=pagamento,
-        entrega=entrega
+        entrega=entrega,
     )
-
     print("Produto atualizado!" if sucesso else "Não foi possível atualizar.")
 
 
 def excluir():
     print("\n--- ARQUIVAR PRODUTO ---")
-
     produto_id = int(input("ID do produto: "))
     produto = obter_detalhes(produto_id)
-
     if not produto:
         print("Produto não encontrado.")
         return
-
     print(f"Produto: {produto['nome']}")
-    confirmacao = input("Digite SIM para arquivar: ").strip()
-
-    if confirmacao == "SIM":
-        if excluir_produto(produto_id):
-            print("Produto arquivado com sucesso.")
-        else:
-            print("Não foi possível arquivar.")
+    if input("Digite SIM para arquivar: ").strip() == "SIM":
+        print("Produto arquivado com sucesso." if excluir_produto(produto_id) else "Não foi possível arquivar.")
     else:
         print("Operação cancelada.")
 
 
 def restaurar():
     produtos = listar_excluidos()
-
     print("\n--- PRODUTOS ARQUIVADOS ---")
-
     if not produtos:
         print("Não existem produtos arquivados.")
         return
-
     for p in produtos:
         print(f"ID: {p['id']} | {p['nome']}")
-
     produto_id = int(input("\nID que deseja restaurar: "))
-
-    if recuperar_produto(produto_id):
-        print("Produto restaurado!")
-    else:
-        print("Produto não encontrado nos arquivados.")
+    print("Produto restaurado!" if recuperar_produto(produto_id) else "Produto não encontrado nos arquivados.")
 
 
 def menu():
@@ -222,37 +395,40 @@ def menu():
         print("""
 ========== GERENCIADOR DE PRODUTOS ==========
 
-1 - Cadastrar produto
-2 - Listar produtos
-3 - Pesquisar produto
-4 - Editar produto
-5 - Arquivar produto
-6 - Restaurar produto
+1 - Cadastrar produto (pesquisa automática)
+2 - Cadastrar produto manualmente
+3 - Listar produtos
+4 - Pesquisar produto
+5 - Editar produto
+6 - Arquivar produto
+7 - Restaurar produto
+8 - Atualizar descrição pesquisando na internet
 0 - Sair
 
 =============================================
 """)
-
         opcao = input("Escolha: ").strip()
-
         try:
             if opcao == "1":
-                cadastrar()
+                cadastrar_pesquisando()
             elif opcao == "2":
-                listar()
+                cadastrar_manual()
             elif opcao == "3":
-                pesquisar()
+                listar()
             elif opcao == "4":
-                editar()
+                pesquisar()
             elif opcao == "5":
-                excluir()
+                editar()
             elif opcao == "6":
+                excluir()
+            elif opcao == "7":
                 restaurar()
+            elif opcao == "8":
+                atualizar_descricao_pesquisando()
             elif opcao == "0":
                 break
             else:
                 print("Opção inválida.")
-
         except (ValueError, TypeError) as erro:
             print(f"Erro nos dados: {erro}")
         except Exception as erro:

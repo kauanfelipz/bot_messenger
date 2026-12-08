@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urljoin, urlparse
+import random
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -27,15 +28,18 @@ from browser.marketplace import (
     URL_MARKETPLACE,
 )
 from database.database import (
-    cancelar_outbox,
+    conversa_pode_automatizar,
     criar_conversa,
     inicializar_banco,
     listar_conversas_cliente,
-    listar_outbox_pendente,
+    listar_outbox_para_recuperacao,
     marcar_outbox_enviada,
+    marcar_outbox_falha,
     marcar_outbox_revisao,
     obter_historico_conversa,
     registrar_cliente,
+    reabrir_outbox_para_envio,
+    reivindicar_outbox,
     salvar_mensagem,
     atualizar_titulo_anuncio,
 )
@@ -45,16 +49,16 @@ from services.atendimento import receber_e_processar
 SELETOR_MENSAGENS = 'div[data-scope="messages_table"][aria-label^="Às"]'
 SELETOR_COMPOSER = 'div[role="textbox"][contenteditable="true"]'
 PREFIXO_COMPOSER = "Escrever para "
-INTERVALO_POLL_SEGUNDOS = 2
-INTERVALO_POLL_CAIXA_SEGUNDOS = 4
+INTERVALO_POLL_SEGUNDOS = round(random.uniform(4, 10), 2)
+INTERVALO_POLL_CAIXA_SEGUNDOS = round(random.uniform(8,15), 2)
 LIMITE_HISTORICO_INICIAL = 40
-ATRASO_DIGITACAO_MS = 65  # efeito visual de digitação sequencial, em ritmo fixo
+ATRASO_DIGITACAO_MS = round(random.uniform(60, 109), 2)  # efeito visual de digitação sequencial, em ritmo fixo
 # Pausas operacionais fixas para a página estabilizar e o fluxo não atravessar
 # conversas em sequência sem dar tempo de ler/carregar o conteúdo.
-ATRASO_APOS_ABRIR_MS = 1_500
-ATRASO_APOS_LEITURA_MS = 1_200
+ATRASO_APOS_ABRIR_MS = round(random.uniform(2_000, 5_000), 2)
+ATRASO_APOS_LEITURA_MS = round(random.uniform(2_000, 5_000), 2)
 ATRASO_ANTES_DO_ENVIO_MS = 1_500
-ATRASO_ENTRE_CONVERSAS_SEGUNDOS = 1.5
+ATRASO_ENTRE_CONVERSAS_SEGUNDOS = round(random.uniform(5.0, 10.0), 2)
 MODO_SOMENTE_LEITURA = False
 
 # O Messenger alterna entre links /messages/t/... e /t/... conforme a conta,
@@ -700,6 +704,7 @@ def processar_mensagens_iniciais(
                     conversa_id,
                     resultado.outbox_id,
                     resultado.resposta,
+                    texto_origem=mensagem.texto,
                     auto_enviar=auto_enviar,
                 )
             else:
@@ -724,100 +729,307 @@ def salvar_mensagem_se_nova(conversa_id: str, role: str, texto: str) -> None:
     salvar_mensagem(conversa_id, role, texto)
 
 
+def _localizar_resposta_no_dom(
+    pagina, resposta: str, texto_origem: str | None = None
+) -> MensagemVisivel | None:
+    """Procura a resposta depois da mensagem de origem, reduzindo falso positivo."""
+    mensagens = ler_mensagens_visiveis(pagina)
+    inicio = 0
+    if texto_origem:
+        origem_normalizada = normalizar_texto(texto_origem)
+        origem_encontrada = False
+        for indice in range(len(mensagens) - 1, -1, -1):
+            mensagem = mensagens[indice]
+            if mensagem.role == "user" and normalizar_texto(mensagem.texto) == origem_normalizada:
+                inicio = indice + 1
+                origem_encontrada = True
+                break
+        if not origem_encontrada:
+            # Sem localizar a entrada correspondente, não podemos afirmar que
+            # uma resposta igual em outra parte do histórico seja deste item.
+            return None
+
+    alvo = normalizar_texto(resposta)
+    for mensagem in reversed(mensagens[inicio:]):
+        if mensagem.role == "assistant" and normalizar_texto(mensagem.texto) == alvo:
+            return mensagem
+    return None
+
+
+def _registrar_outbox_ja_enviada(
+    pagina, conversa_id: str, outbox_id: int, resposta: str,
+    texto_origem: str | None = None,
+) -> bool:
+    """Reconcilia a outbox quando a resposta aparece após a entrada de origem."""
+    mensagem = _localizar_resposta_no_dom(pagina, resposta, texto_origem)
+    if mensagem is None:
+        return False
+    salvar_mensagem(
+        conversa_id,
+        "assistant",
+        resposta,
+        external_id=mensagem.chave,
+        origem="facebook_marketplace",
+    )
+    marcar_outbox_enviada(outbox_id, mensagem.chave)
+    print(f"Outbox #{outbox_id}: a resposta já estava no histórico; registrada como enviada.")
+    return True
+
+
 def enviar_com_confirmacao(
     pagina,
     conversa_id: str,
     outbox_id: int,
     resposta: str,
     *,
+    texto_origem: str | None = None,
     auto_enviar=None,
 ) -> bool:
-    print("\nSugestão do Gemini:")
+    print("\nResposta pendente da outbox:")
     print(f"{resposta}\n")
+
+    # Primeiro reconcilia. Isso evita reenviar uma mensagem que chegou ao
+    # destinatário, mas cuja confirmação não foi persistida antes do restart.
+    if _registrar_outbox_ja_enviada(
+        pagina, conversa_id, outbox_id, resposta, texto_origem
+    ):
+        return True
 
     if MODO_SOMENTE_LEITURA:
         marcar_outbox_revisao(
             outbox_id,
-            "Modo somente leitura: nenhuma mensagem foi enviada ao Messenger.",
+            "Modo somente leitura: nenhuma mensagem foi enviada ao canal.",
         )
-        print("Modo somente leitura ativo; resposta não enviada.")
+        print("Modo somente leitura ativo; resposta mantida para revisão.")
+        return False
+
+    if not conversa_pode_automatizar(conversa_id):
+        print("Automação desativada nesta conversa; resposta permanece na outbox.")
         return False
 
     if auto_enviar is None:
         auto_enviar = AUTO_ENVIAR_RESPOSTAS
 
     if not auto_enviar:
-        decisao = input("Enviar esta resposta pelo Messenger? [s/N]: ").strip().casefold()
+        decisao = input("Enviar esta resposta? [s/N]: ").strip().casefold()
         if decisao not in {"s", "sim"}:
-            print("Resposta não enviada. O item foi cancelado na outbox.")
-            cancelar_outbox(outbox_id, "envio recusado no modo assistido")
+            print("Envio adiado. A resposta continua guardada na outbox.")
             return False
-    else:
-        print("Envio automático habilitado; enviando resposta...")
 
-    pagina.wait_for_timeout(ATRASO_ANTES_DO_ENVIO_MS)
-    composer = pagina.locator(SELETOR_COMPOSER).first
-    composer.click()
-    composer.fill("")
-    # Escreve caractere por caractere em ritmo fixo. Não usa variação aleatória
-    # nem tenta contornar mecanismos de detecção da plataforma.
-    composer.press_sequentially(resposta, delay=ATRASO_DIGITACAO_MS)
-    composer.press("Enter")
-    pagina.wait_for_timeout(1200)
-
-    resposta_normalizada = normalizar_texto(resposta)
-    mensagens_atuais = ler_mensagens_visiveis(pagina)
-    confirmada = any(
-        mensagem.role == "assistant"
-        and normalizar_texto(mensagem.texto) == resposta_normalizada
-        for mensagem in mensagens_atuais[-5:]
-    )
-
-    if not confirmada:
-        marcar_outbox_revisao(
-            outbox_id,
-            "O DOM não confirmou o envio; verificar manualmente antes de repetir.",
-        )
-        print(
-            "Não consegui confirmar visualmente o envio. "
-            "Confira a conversa antes de tentar enviar novamente."
-        )
+    # Reivindica o item antes de interagir com o navegador. Se o processo cair
+    # durante o envio, a inicialização do banco o moverá para revisão.
+    if not reivindicar_outbox(outbox_id):
+        print(f"Outbox #{outbox_id} não está mais pendente; nenhum envio foi feito.")
         return False
 
-    mensagem_confirmada = next(
-        mensagem for mensagem in reversed(mensagens_atuais)
-        if mensagem.role == "assistant"
-        and normalizar_texto(mensagem.texto) == resposta_normalizada
-    )
-    salvar_mensagem(
+    envio_iniciado = False
+    try:
+        print("Enviando resposta...")
+        pagina.wait_for_timeout(ATRASO_ANTES_DO_ENVIO_MS)
+        composer = pagina.locator(SELETOR_COMPOSER).first
+        composer.click()
+        composer.fill("")
+        composer.press_sequentially(resposta, delay=ATRASO_DIGITACAO_MS)
+        envio_iniciado = True
+        composer.press("Enter")
+        pagina.wait_for_timeout(1200)
+
+        mensagem_confirmada = _localizar_resposta_no_dom(
+            pagina, resposta, texto_origem
+        )
+        if mensagem_confirmada is None:
+            marcar_outbox_revisao(
+                outbox_id,
+                "O DOM não confirmou o envio; verificar manualmente antes de repetir.",
+            )
+            print(
+                "Não consegui confirmar visualmente o envio. "
+                "O item foi para revisão para evitar uma resposta duplicada."
+            )
+            return False
+
+        salvar_mensagem(
+            conversa_id,
+            "assistant",
+            resposta,
+            external_id=mensagem_confirmada.chave,
+            origem="facebook_marketplace",
+        )
+        marcar_outbox_enviada(outbox_id, mensagem_confirmada.chave)
+        print("Resposta enviada e histórico atualizado.")
+        return True
+
+    except Exception as erro:
+        if envio_iniciado:
+            marcar_outbox_revisao(
+                outbox_id,
+                f"Falha após iniciar o envio; confirmar no canal antes de repetir: {erro}",
+            )
+        else:
+            marcar_outbox_falha(outbox_id, str(erro))
+        print(f"Falha ao enviar outbox #{outbox_id}: {erro}")
+        return False
+
+
+def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) -> None:
+    outbox_id = item["id"]
+    status = item["status"]
+    texto = item["texto"]
+
+    print(f"\nResposta pendente encontrada (outbox #{outbox_id}, status={status}).")
+    if _registrar_outbox_ja_enviada(
+        pagina, conversa_id, outbox_id, texto, item["mensagem_origem_texto"]
+    ):
+        return
+
+    tentativas = int(item["tentativas"] or 0)
+    if status == "revisao" or (status == "falha" and tentativas > 0):
+        print(
+            "O envio anterior ficou incerto e não encontrei a resposta no histórico visível."
+        )
+        decisao = input("Conferiu a conversa e deseja tentar enviar novamente? [s/N]: ").strip().casefold()
+        if decisao not in {"s", "sim"}:
+            print("Mantido para revisão. Nenhuma mensagem foi enviada.")
+            return
+        if not reabrir_outbox_para_envio(outbox_id):
+            print("Não foi possível reabrir o item; o estado pode ter mudado.")
+            return
+        # Esta confirmação vale apenas para este item incerto.
+        enviar_com_confirmacao(
+            pagina,
+            conversa_id,
+            outbox_id,
+            texto,
+            texto_origem=item["mensagem_origem_texto"],
+            auto_enviar=True,
+        )
+        return
+
+    enviar_com_confirmacao(
+        pagina,
         conversa_id,
-        "assistant",
-        resposta,
-        external_id=mensagem_confirmada.chave,
-        origem="facebook_marketplace",
+        outbox_id,
+        texto,
+        texto_origem=item["mensagem_origem_texto"],
+        auto_enviar=auto_enviar,
     )
-    marcar_outbox_enviada(outbox_id, mensagem_confirmada.chave)
-    print("Resposta enviada e histórico atualizado.")
-    return True
 
 
 def retomar_outbox_da_conversa(
     pagina, conversa_id: str, *, auto_enviar=None
 ) -> None:
-    """Oferece retomada segura de respostas persistidas antes de um restart."""
-    pendentes = [
-        item for item in listar_outbox_pendente()
+    """Retoma itens persistidos da conversa aberta, com reconciliação prévia."""
+    itens = [
+        item for item in listar_outbox_para_recuperacao(1000)
         if item["conversa_id"] == conversa_id
     ]
-    for item in pendentes:
-        print(f"\nResposta pendente encontrada (outbox #{item['id']}).")
-        enviar_com_confirmacao(
+    for item in itens:
+        _retomar_item_outbox(
             pagina,
             conversa_id,
-            item["id"],
-            item["texto"],
+            item,
             auto_enviar=auto_enviar,
         )
+
+
+def _encontrar_conversa_inbox_para_outbox(item, conversas: list[ConversaInbox]):
+    """Só associa por identificador completo; nunca escolhe apenas pelo nome."""
+    identificador = normalizar_texto(item["identificador_externo"] or "")
+    if not identificador:
+        return None
+
+    exatas = [
+        conversa for conversa in conversas
+        if normalizar_texto(conversa.rotulo) == identificador
+    ]
+    if len(exatas) == 1:
+        return exatas[0]
+    if len(exatas) > 1:
+        return None
+
+    por_assinatura = [
+        conversa for conversa in conversas
+        if identificador in normalizar_texto(conversa.assinatura)
+    ]
+    return por_assinatura[0] if len(por_assinatura) == 1 else None
+
+
+def recuperar_outbox_pendente(pagina, *, auto_enviar=None) -> None:
+    """Recupera globalmente a outbox ao iniciar ou sob comando do operador.
+
+    A associação é feita pelo identificador completo salvo para cliente/anúncio.
+    Conversas ambíguas ou não encontradas são deixadas intactas para revisão.
+    """
+    itens = listar_outbox_para_recuperacao(1000)
+    if not itens:
+        print("Outbox: nenhuma resposta pendente ou em revisão.")
+        return
+
+    print(f"Outbox: {len(itens)} resposta(s) precisam ser verificadas.")
+    try:
+        conversas = listar_conversas_inbox(pagina)
+    except Exception as erro:
+        print(f"Não foi possível listar a caixa para recuperar a outbox: {erro}")
+        return
+
+    grupos: dict[str, list] = {}
+    for item in itens:
+        grupos.setdefault(item["conversa_id"], []).append(item)
+
+    for conversa_id, itens_conversa in grupos.items():
+        referencia = itens_conversa[0]
+        conversa_inbox = _encontrar_conversa_inbox_para_outbox(referencia, conversas)
+        if conversa_inbox is None:
+            print(
+                f"Outbox da conversa {conversa_id}: não encontrei uma conversa "
+                "com identificador completo e único; itens preservados."
+            )
+            continue
+
+        try:
+            abrir_conversa_inbox(pagina, conversa_inbox)
+            _nome, chave_aberta, _titulo = obter_identificacao_conversa(pagina)
+            chave_esperada = normalizar_texto(referencia["identificador_externo"] or "")
+            if normalizar_texto(chave_aberta) != chave_esperada:
+                print(
+                    f"Outbox da conversa {conversa_id}: o identificador aberto não "
+                    "confere com o banco; nenhum envio foi feito."
+                )
+                continue
+
+            for item in itens_conversa:
+                # Primeiro permite reconciliar envios antigos, mesmo quando a
+                # janela de atendimento já expirou. Novos envios respeitam a
+                # janela verificada na lista do canal.
+                if _registrar_outbox_ja_enviada(
+                    pagina,
+                    conversa_id,
+                    item["id"],
+                    item["texto"],
+                    item["mensagem_origem_texto"],
+                ):
+                    continue
+
+                if not conversa_inbox.dentro_janela_48h:
+                    print(
+                        f"Outbox #{item['id']} preservada: a conversa está fora "
+                        "da janela operacional de 48 horas ou sem horário verificável."
+                    )
+                    continue
+
+                _retomar_item_outbox(
+                    pagina,
+                    conversa_id,
+                    item,
+                    auto_enviar=auto_enviar,
+                )
+        except Exception as erro:
+            print(f"Falha ao recuperar outbox da conversa {conversa_id}: {erro}")
+        finally:
+            try:
+                voltar_para_inbox(pagina)
+            except Exception as erro:
+                print(f"Não consegui voltar para a caixa após recuperação: {erro}")
 
 
 def ler_comando_console() -> str | None:
@@ -881,8 +1093,11 @@ def monitorar_inbox(pagina) -> None:
     assinaturas_vistas: dict[str, str] = {}
     ultimo_status = None
 
+    print("\nRecuperando respostas já guardadas na outbox...")
+    recuperar_outbox_pendente(pagina, auto_enviar=auto_enviar)
+
     print("\nMonitoramento automático da caixa do Marketplace iniciado.")
-    print("Comandos: [p] pausar automático | [a] ativar automático | [s] sair.\n")
+    print("Comandos: [p] pausar automático | [a] ativar automático | [r] recuperar outbox | [s] sair.\n")
 
     while True:
         comando = ler_comando_console()
@@ -895,8 +1110,10 @@ def monitorar_inbox(pagina) -> None:
         elif comando in {"a", "ativar", "auto", "resume"}:
             auto_enviar = True
             print("Envio automático ativado nesta execução.")
+        elif comando in {"r", "recuperar", "outbox"}:
+            recuperar_outbox_pendente(pagina, auto_enviar=auto_enviar)
         elif comando in {"h", "ajuda", "help"}:
-            print("Comandos: [p] pausar | [a] ativar | [s] sair")
+            print("Comandos: [p] pausar | [a] ativar | [r] recuperar outbox | [s] sair")
 
         if pagina.is_closed():
             print("A página do navegador foi fechada.")
@@ -950,6 +1167,8 @@ def monitorar_inbox(pagina) -> None:
             elif comando in {"a", "ativar", "auto", "resume"}:
                 auto_enviar = True
                 print("Envio automático ativado nesta execução.")
+            elif comando in {"r", "recuperar", "outbox"}:
+                recuperar_outbox_pendente(pagina, auto_enviar=auto_enviar)
 
             print(f"\nAbrindo conversa detectada: {conversa.rotulo}")
             try:
@@ -1068,6 +1287,7 @@ def monitorar_conversa(pagina) -> None:
                     conversa_id,
                     resultado.outbox_id,
                     resultado.resposta,
+                    texto_origem=mensagem.texto,
                     auto_enviar=auto_enviar,
                 )
                 mensagens_vistas.add(mensagem.chave)

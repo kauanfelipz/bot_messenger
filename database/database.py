@@ -572,8 +572,65 @@ def enfileirar_resposta(conversa_id, mensagem_origem_id, texto, idempotency_key=
 
 
 def listar_outbox_pendente(limite=20):
+    """Lista somente itens seguros para tentativa normal de envio."""
     with conectar() as db:
-        return db.execute("SELECT * FROM outbox_respostas WHERE status IN ('pendente', 'falha') AND disponivel_em <= CURRENT_TIMESTAMP ORDER BY id LIMIT ?", (max(1, min(int(limite), 100)),)).fetchall()
+        return db.execute(
+            "SELECT * FROM outbox_respostas "
+            "WHERE status IN ('pendente', 'falha') "
+            "AND disponivel_em <= CURRENT_TIMESTAMP ORDER BY id LIMIT ?",
+            (max(1, min(int(limite), 100)),),
+        ).fetchall()
+
+
+def listar_outbox_para_recuperacao(limite=200):
+    """Lista respostas que precisam ser reconciliadas após uma reinicialização.
+
+    Inclui `revisao`, mas não significa autorização para reenviá-las: o
+    adaptador deve primeiro verificar no histórico do canal se o texto já foi
+    enviado e pedir confirmação humana quando o resultado continuar incerto.
+    """
+    with conectar() as db:
+        return db.execute(
+            """
+            SELECT
+                o.*,
+                c.titulo_anuncio,
+                c.origem AS conversa_origem,
+                c.modo_atendimento,
+                cl.nome AS cliente_nome,
+                cl.identificador_externo,
+                m.texto AS mensagem_origem_texto,
+                m.external_id AS mensagem_origem_external_id
+            FROM outbox_respostas AS o
+            JOIN conversas AS c ON c.id = o.conversa_id
+            LEFT JOIN clientes AS cl ON cl.id = c.cliente_id
+            LEFT JOIN mensagens AS m ON m.id = o.mensagem_origem_id
+            WHERE o.status IN ('pendente', 'falha', 'revisao')
+              AND o.disponivel_em <= CURRENT_TIMESTAMP
+            ORDER BY o.id
+            LIMIT ?
+            """,
+            (max(1, min(int(limite), 1000)),),
+        ).fetchall()
+
+
+def reabrir_outbox_para_envio(outbox_id):
+    """Recoloca um item em revisão/falha na fila após decisão explícita.
+
+    Não reabre itens enviados, cancelados ou que ainda estejam em processamento.
+    """
+    with conectar() as db:
+        cursor = db.execute(
+            """
+            UPDATE outbox_respostas
+            SET status = 'pendente', ultimo_erro = NULL,
+                disponivel_em = CURRENT_TIMESTAMP,
+                atualizado_em = CURRENT_TIMESTAMP
+            WHERE id = ? AND status IN ('falha', 'revisao')
+            """,
+            (outbox_id,),
+        )
+        return cursor.rowcount == 1
 
 
 def reivindicar_outbox(outbox_id):
