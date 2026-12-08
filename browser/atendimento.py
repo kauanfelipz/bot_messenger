@@ -37,6 +37,7 @@ from database.database import (
     marcar_outbox_falha,
     marcar_outbox_revisao,
     obter_historico_conversa,
+    atualizar_outbox_texto,
     registrar_cliente,
     reabrir_outbox_para_envio,
     reivindicar_outbox,
@@ -705,6 +706,7 @@ def processar_mensagens_iniciais(
                     resultado.outbox_id,
                     resultado.resposta,
                     texto_origem=mensagem.texto,
+                    titulo_anuncio=titulo_anuncio,
                     auto_enviar=auto_enviar,
                 )
             else:
@@ -776,6 +778,28 @@ def _registrar_outbox_ja_enviada(
     return True
 
 
+def _refazer_resposta_outbox(
+    conversa_id: str,
+    texto_origem: str | None,
+    titulo_anuncio: str | None,
+) -> str | None:
+    """Gera uma nova sugestão usando o histórico atual da conversa."""
+    if not texto_origem:
+        print("Não há mensagem original suficiente para refazer a resposta.")
+        return None
+    historico = obter_historico_conversa(conversa_id, limite=20)
+    historico_dict = [dict(item) for item in historico]
+    nova_resposta = gerar_resposta(
+        texto_origem,
+        historico_dict,
+        titulo_anuncio=titulo_anuncio,
+    )
+    if not nova_resposta or not nova_resposta.strip():
+        print("A IA não gerou uma nova resposta utilizável.")
+        return None
+    return nova_resposta.strip()
+
+
 def enviar_com_confirmacao(
     pagina,
     conversa_id: str,
@@ -783,11 +807,9 @@ def enviar_com_confirmacao(
     resposta: str,
     *,
     texto_origem: str | None = None,
+    titulo_anuncio: str | None = None,
     auto_enviar=None,
 ) -> bool:
-    print("\nResposta pendente da outbox:")
-    print(f"{resposta}\n")
-
     # Primeiro reconcilia. Isso evita reenviar uma mensagem que chegou ao
     # destinatário, mas cuja confirmação não foi persistida antes do restart.
     if _registrar_outbox_ja_enviada(
@@ -811,10 +833,40 @@ def enviar_com_confirmacao(
         auto_enviar = AUTO_ENVIAR_RESPOSTAS
 
     if not auto_enviar:
-        decisao = input("Enviar esta resposta? [s/N]: ").strip().casefold()
-        if decisao not in {"s", "sim"}:
+        while True:
+            print("\nResposta pendente da outbox:")
+            print(f"{resposta}\n")
+            decisao = input(
+                "[s] enviar | [r] refazer e repensar | [n] adiar: "
+            ).strip().casefold()
+            if decisao in {"s", "sim", "enviar", "confirmar"}:
+                break
+            if decisao in {"r", "refazer", "repensar", "regerar"}:
+                try:
+                    nova_resposta = _refazer_resposta_outbox(
+                        conversa_id,
+                        texto_origem,
+                        titulo_anuncio,
+                    )
+                except IAIndisponivelError as erro:
+                    print(f"Não foi possível refazer agora: {erro}")
+                    continue
+                except Exception as erro:
+                    print(f"Falha ao refazer a resposta: {erro}")
+                    continue
+                if not nova_resposta:
+                    continue
+                if not atualizar_outbox_texto(outbox_id, nova_resposta):
+                    print("A outbox mudou de estado; não atualizei esta sugestão.")
+                    return False
+                resposta = nova_resposta
+                print("Nova sugestão gerada e salva na outbox. Revise-a antes de enviar.")
+                continue
             print("Envio adiado. A resposta continua guardada na outbox.")
             return False
+    else:
+        print("\nResposta pendente da outbox:")
+        print(f"{resposta}\n")
 
     # Reivindica o item antes de interagir com o navegador. Se o processo cair
     # durante o envio, a inicialização do banco o moverá para revisão.
@@ -887,8 +939,38 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
         print(
             "O envio anterior ficou incerto e não encontrei a resposta no histórico visível."
         )
-        decisao = input("Conferiu a conversa e deseja tentar enviar novamente? [s/N]: ").strip().casefold()
-        if decisao not in {"s", "sim"}:
+        decisao = input(
+            "[s] tentar enviar | [r] refazer e repensar | [n] manter em revisão: "
+        ).strip().casefold()
+        if decisao in {"r", "refazer", "repensar", "regerar"}:
+            try:
+                nova_resposta = _refazer_resposta_outbox(
+                    conversa_id,
+                    item["mensagem_origem_texto"],
+                    item["titulo_anuncio"],
+                )
+            except IAIndisponivelError as erro:
+                print(f"Não foi possível refazer agora: {erro}")
+                return
+            except Exception as erro:
+                print(f"Falha ao refazer a resposta: {erro}")
+                return
+            if not nova_resposta or not atualizar_outbox_texto(outbox_id, nova_resposta):
+                print("Não consegui salvar a nova sugestão na outbox.")
+                return
+            texto = nova_resposta
+            print("Nova sugestão gerada e salva na outbox. Ela ainda precisa de confirmação.")
+            enviar_com_confirmacao(
+                pagina,
+                conversa_id,
+                outbox_id,
+                texto,
+                texto_origem=item["mensagem_origem_texto"],
+                titulo_anuncio=item["titulo_anuncio"],
+                auto_enviar=False,
+            )
+            return
+        if decisao not in {"s", "sim", "enviar", "confirmar"}:
             print("Mantido para revisão. Nenhuma mensagem foi enviada.")
             return
         if not reabrir_outbox_para_envio(outbox_id):
@@ -901,6 +983,7 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
             outbox_id,
             texto,
             texto_origem=item["mensagem_origem_texto"],
+            titulo_anuncio=item["titulo_anuncio"],
             auto_enviar=True,
         )
         return
@@ -911,6 +994,7 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
         outbox_id,
         texto,
         texto_origem=item["mensagem_origem_texto"],
+        titulo_anuncio=item["titulo_anuncio"],
         auto_enviar=auto_enviar,
     )
 
@@ -1288,6 +1372,7 @@ def monitorar_conversa(pagina) -> None:
                     resultado.outbox_id,
                     resultado.resposta,
                     texto_origem=mensagem.texto,
+                    titulo_anuncio=titulo_anuncio,
                     auto_enviar=auto_enviar,
                 )
                 mensagens_vistas.add(mensagem.chave)

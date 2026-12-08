@@ -2,9 +2,11 @@ import unittest
 from unittest.mock import patch
 
 from ai.assistant import (
+    RESPOSTA_SOMENTE_VENDAS,
     _produtos_relevantes,
     _resposta_catalogo_direta,
     _resposta_fora_do_escopo,
+    _eh_proposta_de_troca,
     gerar_resposta,
 )
 
@@ -192,8 +194,78 @@ class AITestCase(unittest.TestCase):
         )
         self.assertEqual(
             resposta,
-            "O melhor valor que consigo fazer no Ryzen 5 5500 é R$ 550,00.",
+            "O melhor valor que consigo fazer no Ryzen 5 5500 é R$ 567,15 no Pix ou dinheiro — última unidade disponível.",
         )
+
+    def test_preco_sem_modalidade_mostra_cartao_e_pix(self):
+        resposta = _resposta_catalogo_direta(
+            "Qual o preço?",
+            [{
+                "nome": "Ryzen 5 5500",
+                "preco": 597,
+                "preco_minimo": 550,
+                "estoque": 1,
+            }],
+        )
+        self.assertIn("cartão R$ 597,00", resposta)
+        self.assertIn("em até 6x sem juros de R$ 99,50", resposta)
+        self.assertIn("Pix/dinheiro R$ 567,15", resposta)
+        self.assertNotIn("550,00", resposta)
+
+    def test_preco_por_modalidade_mostra_somente_modalidade_solicitada(self):
+        resposta = _resposta_catalogo_direta(
+            "Quanto fica no Pix?",
+            [{"nome": "Ryzen 5 5500", "preco": 597, "preco_minimo": 550}],
+        )
+        self.assertEqual(resposta, "Ryzen 5 5500: R$ 567,15 no Pix.")
+        self.assertNotIn("cartão", resposta)
+
+    def test_preco_no_cartao_informa_parcelamento(self):
+        resposta = _resposta_catalogo_direta(
+            "Quanto fica no cartão?",
+            [{"nome": "Amplificador", "preco": 280, "preco_minimo": 250}],
+        )
+        self.assertEqual(
+            resposta,
+            "Amplificador: cartão R$ 280,00 em até 3x sem juros de R$ 93,33.",
+        )
+
+    def test_disponibilidade_nao_revela_quantidade_normalmente(self):
+        resposta = _resposta_catalogo_direta(
+            "Esse item está disponível?",
+            [{"nome": "Amplificador", "preco": 280, "estoque": 2}],
+        )
+        self.assertEqual(resposta, "Sim, Amplificador: disponível.")
+        self.assertNotIn("2", resposta)
+
+    def test_disponibilidade_avisa_ultima_unidade(self):
+        resposta = _resposta_catalogo_direta(
+            "Esse item está disponível?",
+            [{"nome": "Amplificador", "preco": 280, "estoque": 1}],
+        )
+        self.assertIn("última unidade disponível", resposta)
+        self.assertNotIn("1 unidade", resposta)
+
+    def test_quantidade_so_aparece_se_for_perguntada(self):
+        resposta = _resposta_catalogo_direta(
+            "Quantas unidades vocês têm?",
+            [{"nome": "Amplificador", "preco": 280, "estoque": 2}],
+        )
+        self.assertEqual(resposta, "Sim, Amplificador: 2 unidades disponíveis.")
+
+    def test_piso_interno_so_e_usado_se_desconto_passar_dele(self):
+        resposta = _resposta_catalogo_direta(
+            "Qual o menor preço?",
+            [{"nome": "Produto", "preco": 350, "preco_minimo": 340}],
+        )
+        self.assertEqual(
+            resposta,
+            "O melhor valor que consigo fazer no Produto é R$ 340,00 no Pix ou dinheiro.",
+        )
+
+    def test_troca_e_interceptada_antes_da_ia(self):
+        self.assertTrue(_eh_proposta_de_troca("Aceita meu celular como parte do pagamento?"))
+        self.assertEqual(gerar_resposta("Aceita troca?"), RESPOSTA_SOMENTE_VENDAS)
 
     def test_rejeita_fuga_da_ia_e_responde_disponibilidade_do_banco(self):
         fake = FakeClientRecusando()

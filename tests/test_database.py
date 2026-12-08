@@ -78,6 +78,27 @@ class DatabaseTestCase(unittest.TestCase):
         database.marcar_outbox_enviada(item["id"], "sent-1")
         self.assertEqual(database.listar_outbox_pendente(), [])
 
+    def test_outbox_pode_ser_reescrita_antes_da_confirmacao(self):
+        conversa_id, _ = self.criar_contexto()
+        mensagem_id = database.salvar_mensagem(conversa_id, "user", "Como pode fazer?")
+        outbox_id = database.enfileirar_resposta(
+            conversa_id,
+            mensagem_id,
+            "Resposta inicial",
+            "key-reescrita",
+        )
+        self.assertTrue(database.atualizar_outbox_texto(outbox_id, "Resposta repensada"))
+        item = database.listar_outbox_pendente()[0]
+        self.assertEqual(item["texto"], "Resposta repensada")
+        self.assertEqual(item["status"], "pendente")
+
+        database.reivindicar_outbox(outbox_id)
+        database.marcar_outbox_revisao(outbox_id, "teste")
+        self.assertTrue(database.atualizar_outbox_texto(outbox_id, "Resposta revisada novamente"))
+        item = database.listar_outbox_para_recuperacao()[0]
+        self.assertEqual(item["texto"], "Resposta revisada novamente")
+        self.assertEqual(item["status"], "pendente")
+
     def test_modo_humano_impede_automacao(self):
         conversa_id, _ = self.criar_contexto()
         self.assertTrue(database.atualizar_modo_atendimento(conversa_id, "humano", "operador"))

@@ -10,6 +10,15 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
 WHATSAPP_LOJA = os.getenv("WHATSAPP", "").strip()
 ENDERECO_LOJA = os.getenv("ENDERECO", "").strip()
 AUTO_ENVIAR_RESPOSTAS = (os.getenv("AUTO_ENVIAR_RESPOSTAS", "false").strip().casefold() in {"1", "true", "sim", "s", "yes"})
+DESCONTO_PIX_DINHEIRO_PERCENTUAL = os.getenv(
+    "DESCONTO_PIX_DINHEIRO_PERCENTUAL", "5"
+).strip() or "5"
+VALOR_ALVO_PARCELA_CARTAO = os.getenv(
+    "VALOR_ALVO_PARCELA_CARTAO", "100"
+).strip() or "100"
+MAX_PARCELAS_SEM_JUROS = os.getenv(
+    "MAX_PARCELAS_SEM_JUROS", "12"
+).strip() or "12"
 
 PONTO_REFERENCIA = os.getenv(
     "REFERENCIA", ""

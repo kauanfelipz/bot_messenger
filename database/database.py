@@ -571,6 +571,24 @@ def enfileirar_resposta(conversa_id, mensagem_origem_id, texto, idempotency_key=
         return cursor.lastrowid
 
 
+def atualizar_outbox_texto(outbox_id, texto):
+    """Substitui uma sugestão antes do envio e devolve o item à fila segura."""
+    if not texto or not texto.strip():
+        raise ValueError("Texto da resposta obrigatório.")
+    with conectar() as db:
+        cursor = db.execute(
+            """
+            UPDATE outbox_respostas
+            SET texto = ?, status = 'pendente', ultimo_erro = NULL,
+                disponivel_em = CURRENT_TIMESTAMP,
+                atualizado_em = CURRENT_TIMESTAMP
+            WHERE id = ? AND status IN ('pendente', 'falha', 'revisao')
+            """,
+            (texto.strip(), outbox_id),
+        )
+        return cursor.rowcount == 1
+
+
 def listar_outbox_pendente(limite=20):
     """Lista somente itens seguros para tentativa normal de envio."""
     with conectar() as db:
