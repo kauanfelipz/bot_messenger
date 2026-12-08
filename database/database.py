@@ -92,6 +92,18 @@ def inicializar_banco() -> None:
             )
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS servicos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
+                categoria TEXT,
+                descricao TEXT NOT NULL,
+                agendamento TEXT,
+                orcamento TEXT,
+                ativo INTEGER NOT NULL DEFAULT 1,
+                criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS conversas (
                 id TEXT PRIMARY KEY,
                 origem TEXT NOT NULL DEFAULT 'teste',
@@ -224,6 +236,9 @@ def inicializar_banco() -> None:
         # presas em processamento. Elas voltam para retry/revisão explícita.
         db.execute("UPDATE mensagens SET status = 'falha', erro = COALESCE(erro, 'processamento interrompido') WHERE status = 'processando'")
         db.execute("UPDATE outbox_respostas SET status = 'revisao', ultimo_erro = COALESCE(ultimo_erro, 'envio interrompido') WHERE status = 'processando'")
+        # Limpa confirmações gravadas por versões anteriores que não removiam
+        # o item enviado da fila. A mensagem correspondente segue no histórico.
+        db.execute("DELETE FROM outbox_respostas WHERE status = 'enviada'")
         db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
 
 
@@ -304,16 +319,129 @@ def restaurar_produto(produto_id):
         return cursor.rowcount > 0
 
 
-def obter_historico_conversa(conversa_id, limite=12, excluir_id=None):
+def cadastrar_servico(nome, descricao, categoria=None, agendamento=None, orcamento=None):
+    if not nome or not nome.strip():
+        raise ValueError("O nome do serviço é obrigatório.")
+    if not descricao or not descricao.strip():
+        raise ValueError("A descrição do serviço é obrigatória.")
+    with conectar() as db:
+        cursor = db.execute(
+            """
+            INSERT INTO servicos(nome, categoria, descricao, agendamento, orcamento)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                nome.strip(), categoria.strip() if categoria else None,
+                descricao.strip(), agendamento.strip() if agendamento else None,
+                orcamento.strip() if orcamento else None,
+            ),
+        )
+        return cursor.lastrowid
+
+
+def listar_servicos():
+    with conectar() as db:
+        return db.execute(
+            "SELECT * FROM servicos WHERE ativo = 1 ORDER BY nome"
+        ).fetchall()
+
+
+def buscar_servicos(termo):
+    termo = (termo or "").strip()
+    if not termo:
+        return []
+    like = f"%{termo}%"
+    with conectar() as db:
+        return db.execute(
+            """
+            SELECT * FROM servicos
+            WHERE ativo = 1 AND (nome LIKE ? OR categoria LIKE ? OR descricao LIKE ?)
+            ORDER BY nome
+            """,
+            (like, like, like),
+        ).fetchall()
+
+
+def obter_servico(servico_id):
+    with conectar() as db:
+        return db.execute(
+            "SELECT * FROM servicos WHERE id = ? AND ativo = 1",
+            (servico_id,),
+        ).fetchone()
+
+
+def atualizar_servico(servico_id, **campos):
+    permitidos = {"nome", "categoria", "descricao", "agendamento", "orcamento"}
+    campos = {chave: valor for chave, valor in campos.items() if chave in permitidos}
+    if not campos:
+        raise ValueError("Nenhum campo válido informado.")
+    existente = obter_servico(servico_id)
+    if existente is None:
+        return False
+    dados = dict(existente)
+    dados.update(campos)
+    if not dados["nome"] or not str(dados["nome"]).strip():
+        raise ValueError("O nome do serviço é obrigatório.")
+    if not dados["descricao"] or not str(dados["descricao"]).strip():
+        raise ValueError("A descrição do serviço é obrigatória.")
+    colunas = ", ".join(f"{campo} = ?" for campo in campos)
+    valores = [valor.strip() if isinstance(valor, str) else valor for valor in campos.values()]
+    with conectar() as db:
+        cursor = db.execute(
+            f"UPDATE servicos SET {colunas} WHERE id = ? AND ativo = 1",
+            (*valores, servico_id),
+        )
+        return cursor.rowcount > 0
+
+
+def arquivar_servico(servico_id):
+    with conectar() as db:
+        cursor = db.execute(
+            "UPDATE servicos SET ativo = 0 WHERE id = ? AND ativo = 1",
+            (servico_id,),
+        )
+        return cursor.rowcount > 0
+
+
+def listar_servicos_arquivados():
+    with conectar() as db:
+        return db.execute(
+            "SELECT * FROM servicos WHERE ativo = 0 ORDER BY nome"
+        ).fetchall()
+
+
+def restaurar_servico(servico_id):
+    with conectar() as db:
+        cursor = db.execute(
+            "UPDATE servicos SET ativo = 1 WHERE id = ? AND ativo = 0",
+            (servico_id,),
+        )
+        return cursor.rowcount > 0
+
+
+def obter_historico_conversa(conversa_id, limite=None, excluir_id=None):
     if not conversa_id or not conversa_id.strip():
         raise ValueError("Identificador da conversa obrigatório.")
-    limite = max(1, min(int(limite), 100))
+    if limite is not None:
+        limite = max(1, int(limite))
     with conectar() as db:
-        if excluir_id is None:
+        if limite is None and excluir_id is None:
+            linhas = db.execute(
+                "SELECT role, texto FROM mensagens WHERE conversa_id = ? ORDER BY id ASC",
+                (conversa_id,),
+            ).fetchall()
+        elif limite is None:
+            linhas = db.execute(
+                "SELECT role, texto FROM mensagens WHERE conversa_id = ? AND id <> ? ORDER BY id ASC",
+                (conversa_id, excluir_id),
+            ).fetchall()
+        elif excluir_id is None:
             linhas = db.execute("SELECT role, texto FROM mensagens WHERE conversa_id = ? ORDER BY id DESC LIMIT ?", (conversa_id, limite)).fetchall()
         else:
             linhas = db.execute("SELECT role, texto FROM mensagens WHERE conversa_id = ? AND id <> ? ORDER BY id DESC LIMIT ?", (conversa_id, excluir_id, limite)).fetchall()
-    return [{"role": linha["role"], "text": linha["texto"]} for linha in reversed(linhas)]
+    if limite is not None:
+        linhas = reversed(linhas)
+    return [{"role": linha["role"], "text": linha["texto"]} for linha in linhas]
 
 
 def _atualizar_conversa(db, conversa_id, falha=None):
@@ -660,6 +788,54 @@ def reivindicar_outbox(outbox_id):
 def marcar_outbox_enviada(outbox_id, external_id=None):
     with conectar() as db:
         db.execute("UPDATE outbox_respostas SET status = 'enviada', external_id = ?, ultimo_erro = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?", (external_id, outbox_id))
+
+
+def remover_outbox_enviada(outbox_id):
+    """Remove da fila um item cuja entrega já foi confirmada pelo canal."""
+    with conectar() as db:
+        cursor = db.execute(
+            "DELETE FROM outbox_respostas WHERE id = ? AND status = 'enviada'",
+            (outbox_id,),
+        )
+        return cursor.rowcount == 1
+
+
+def confirmar_outbox_enviada(outbox_id, external_id=None):
+    """Confirma e remove da outbox em uma única transação."""
+    with conectar() as db:
+        cursor = db.execute(
+            "UPDATE outbox_respostas SET status = 'enviada', external_id = ?, "
+            "ultimo_erro = NULL, atualizado_em = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND status IN ('pendente', 'falha', 'revisao', 'processando', 'enviada')",
+            (external_id, outbox_id),
+        )
+        if cursor.rowcount != 1:
+            return False
+        db.execute(
+            "DELETE FROM outbox_respostas WHERE id = ? AND status = 'enviada'",
+            (outbox_id,),
+        )
+        return True
+
+
+def obter_resposta_assistente_da_outbox(outbox_id):
+    """Retorna uma resposta local criada depois da mensagem que gerou a outbox."""
+    with conectar() as db:
+        return db.execute(
+            """
+            SELECT resposta.*
+            FROM outbox_respostas AS o
+            JOIN mensagens AS origem ON origem.id = o.mensagem_origem_id
+            JOIN mensagens AS resposta
+              ON resposta.conversa_id = origem.conversa_id
+             AND resposta.id > origem.id
+             AND resposta.role = 'assistant'
+            WHERE o.id = ?
+            ORDER BY resposta.id
+            LIMIT 1
+            """,
+            (outbox_id,),
+        ).fetchone()
 
 
 def marcar_outbox_falha(outbox_id, erro):

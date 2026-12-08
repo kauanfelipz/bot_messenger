@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from database.database import (
+    confirmar_outbox_enviada,
     conversa_pode_automatizar,
     listar_outbox_pendente,
-    marcar_outbox_enviada,
     marcar_outbox_falha,
     reivindicar_outbox,
 )
@@ -25,7 +25,7 @@ def processar_outbox(enviador, limite=20):
             continue
         try:
             external_id = enviador(item)
-            marcar_outbox_enviada(item["id"], external_id)
+            confirmar_outbox_enviada(item["id"], external_id)
             resultados.append((item["id"], "enviada"))
         except Exception as erro:
             marcar_outbox_falha(item["id"], str(erro))

@@ -22,14 +22,13 @@ O projeto agora possui um núcleo de atendimento testável sem navegador:
 - bloqueio de respostas genéricas, catálogo fora do anúncio e exposição de
   preço mínimo interno.
 
-O monitor do Marketplace varre automaticamente a caixa de conversas. Na
-primeira varredura ele abre as conversas visíveis para atender mensagens que já
-chegaram; depois reabre somente quando o preview da conversa muda. Em cada
-abertura, lê o título do anúncio, importa o histórico e responde somente a
-última mensagem do cliente que ficou depois da última resposta do vendedor.
-Por segurança, somente conversas cujo preview indica uma mensagem com menos de
-48 horas entram na fila; conversas sem horário interpretável também são
-ignoradas.
+O monitor do Marketplace inicia em standby: na primeira varredura, abre apenas
+conversas cuja última atividade tem menos de 2 horas e ignora o restante. Em
+cada conversa usa até seis mensagens recentes como contexto, mas processa
+somente a mensagem mais recente do cliente; não percorre nem reenvia a conversa
+inteira. Depois, aguarda mudanças nos previews. Conversas sem horário
+interpretável também são ignoradas. O modo opcional de processamento do backlog
+usa a janela maior de 12 horas.
 Há pausas operacionais entre abrir, ler, preparar/enviar e trocar de conversa
 para a página terminar de carregar cada atendimento antes de seguir para o
 próximo.
@@ -52,6 +51,12 @@ cartão. Pix e dinheiro recebem o desconto configurado em
 interno cadastrado. O `preco_minimo` nunca é enviado ao Gemini nem revelado ao
 cliente; ele só limita o desconto calculado pelo código.
 
+Quando o cliente pede uma opção mais simples ou mais em conta, o atendimento
+seleciona até dois produtos disponíveis do escopo do anúncio, ordenados pelo
+preço, e apresenta apenas nome e valor para facilitar a escolha. Se o pedido
+indicar um tipo de produto (por exemplo, aparelho de som), acessórios ficam
+fora da comparação.
+
 No cartão, o sistema calcula automaticamente a quantidade de parcelas sem
 juros mais próxima de `VALOR_ALVO_PARCELA_CARTAO` (R$ 100 por padrão),
 respeitando `MAX_PARCELAS_SEM_JUROS` (12 por padrão). Por exemplo, um produto
@@ -66,6 +71,16 @@ A loja trabalha exclusivamente com vendas. Propostas de troca, permuta,
 celular ou produto usado como entrada são recusadas antes da chamada ao
 Gemini, com uma resposta fixa. A IA também recebe essa regra no prompt e não
 pode inventar parcelamentos, juros ou descontos adicionais.
+
+O atendimento também conhece os serviços informados pela empresa: manutenção
+de som automotivo em fontes, amplificadores, processadores de áudio,
+multimídias e aparelhos Pioneer; especialização em Stetsom, Taramps, Usina,
+Soundigital e JFA; venda de baterias automotivas convencionais e EFB.
+Orçamentos de manutenção são feitos após avaliar o aparelho na empresa, não
+por WhatsApp. A garantia de três meses vale para as manutenções.
+Serviços ficam em uma tabela própria, sem exigir preço ou estoque como um
+produto. No `catalogo_cli.py`, as opções 9–14 permitem cadastrar, listar,
+pesquisar, editar, arquivar e restaurar serviços.
 
 O atendimento não informa a quantidade de unidades por padrão. Quando o
 cliente pergunta sobre estoque, responde apenas disponibilidade; se houver
@@ -83,6 +98,15 @@ Quando o envio estiver pausado, cada resposta pendente da outbox apresenta três
 opções: `s` confirma o envio, `r` pede uma nova resposta usando o histórico
 atual da conversa e `n` mantém a sugestão guardada. Itens em revisão após uma
 queda ou falha também exigem essa decisão antes de uma nova tentativa.
+Depois que o canal confirma a resposta, ela é salva no histórico da conversa e
+removida da outbox. Se a aplicação reiniciar, compara a resposta pendente com o
+histórico visível do Marketplace; ao encontrar qualquer resposta do vendedor
+depois da mensagem original, registra a confirmação e limpa a outbox, mesmo se
+o texto tiver sido editado manualmente. Itens antigos já marcados como enviados
+também são removidos na inicialização. Se um erro impedir o processamento, a
+conversa volta a ser tentada após um intervalo enquanto as demais continuam
+sendo atendidas. Quando faltar informação no cadastro, o cliente recebe uma
+resposta dizendo que a equipe vai confirmar, em vez de o bot inventar dados.
 
 ## Preparação
 
@@ -157,6 +181,11 @@ Ao iniciar, deixe o perfil persistente conectado ao Messenger. O processo
 entra na caixa do Marketplace sozinho e mantém a página aberta para detectar
 novos previews. Durante a execução, digite `p` e ENTER para pausar o envio, `a`
 e ENTER para reativar ou `s` e ENTER para encerrar.
+
+Respostas antigas guardadas na outbox não são enviadas automaticamente no
+standby; use o comando `r` para recuperá-las. Se quiser que a inicialização
+também processe conversas que já estavam na caixa, execute com
+`--processar-pendentes-iniciais`.
 
 O perfil persistente do navegador fica em `kakajotta_auto/` e está ignorado
 pelo Git. Nunca compartilhe essa pasta: ela pode conter cookies e sessão.

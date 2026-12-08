@@ -166,18 +166,32 @@ class BrowserParserTestCase(unittest.TestCase):
             )
         )
 
-    def test_janela_de_atendimento_e_de_quarenta_e_oito_horas(self):
+    def test_janela_de_atendimento_e_de_doze_horas(self):
         self.assertEqual(extrair_idade_conversa("Cliente · Produto · 7 min"), 7 * 60)
         self.assertEqual(extrair_idade_conversa("Cliente · Produto · 2h"), 2 * 60 * 60)
         self.assertEqual(extrair_idade_conversa("Cliente · Produto · ontem"), 24 * 60 * 60)
         self.assertIsNone(extrair_idade_conversa("Cliente · Produto · 12 de março"))
+        dentro = interpretar_item_inbox(
+            "/marketplace/t/124",
+            aria_label="Conversa: Cliente · Produto",
+            texto="Cliente · Produto\nCliente: Oi\n·\n1h",
+        )
+        limite = interpretar_item_inbox(
+            "/marketplace/t/125",
+            aria_label="Conversa: Cliente · Produto",
+            texto="Cliente · Produto\nCliente: Oi\n·\n2h",
+        )
+        self.assertTrue(dentro.dentro_janela_2h)
+        self.assertFalse(limite.dentro_janela_2h)
+        self.assertTrue(limite.dentro_janela_12h)
         item = interpretar_item_inbox(
             "/marketplace/t/123",
             aria_label="Conversa em grupo: Cliente · Produto",
             texto="Cliente · Produto\nCliente: Oi\n·\n3 dias",
         )
         self.assertIsNotNone(item)
-        self.assertFalse(item.dentro_janela_48h)
+        self.assertFalse(item.dentro_janela_2h)
+        self.assertFalse(item.dentro_janela_12h)
 
 
 if __name__ == "__main__":

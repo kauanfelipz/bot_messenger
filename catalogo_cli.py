@@ -8,6 +8,14 @@ from products.catalog import (
     listar_excluidos,
     recuperar_produto,
     formatar_preco,
+    adicionar_servico,
+    listar_servicos,
+    pesquisar_servicos,
+    obter_detalhes_servico,
+    editar_servico,
+    arquivar_servico,
+    listar_servicos_arquivados,
+    recuperar_servico,
 )
 from products.research import (
     PesquisaProdutoError,
@@ -15,6 +23,7 @@ from products.research import (
     salvar_fontes_produto,
     obter_fontes_produto,
 )
+from database.database import inicializar_banco
 
 
 def _ler_preco(rotulo):
@@ -258,6 +267,98 @@ def cadastrar_manual():
     print(f"\nProduto cadastrado! ID: {produto_id}")
 
 
+def cadastrar_servico_manual():
+    print("\n--- CADASTRO MANUAL DE SERVIÇO ---")
+    nome = input("Nome do serviço: ").strip()
+    categoria = input("Categoria: ").strip()
+    descricao = input("Descrição: ").strip()
+    agendamento = input("Como agendar: ").strip()
+    orcamento = input("Como obter orçamento: ").strip()
+    servico_id = adicionar_servico(
+        nome=nome,
+        categoria=categoria or None,
+        descricao=descricao,
+        agendamento=agendamento or None,
+        orcamento=orcamento or None,
+    )
+    print(f"\nServiço cadastrado! ID: {servico_id}")
+
+
+def listar_servicos_cli(servicos=None):
+    servicos = [dict(s) for s in (servicos if servicos is not None else listar_servicos())]
+    print("\n--- SERVIÇOS ATIVOS ---")
+    if not servicos:
+        print("Nenhum serviço cadastrado.")
+        return
+    for servico in servicos:
+        print(
+            f"\nID: {servico['id']} | {servico['nome']}"
+            f"\nCategoria: {servico.get('categoria') or 'Não informada'}"
+            f"\nDescrição: {servico['descricao']}"
+            f"\nAgendamento: {servico.get('agendamento') or 'Não informado'}"
+            f"\nOrçamento: {servico.get('orcamento') or 'Não informado'}"
+        )
+
+
+def pesquisar_servico_cli():
+    termo = input("\nNome ou termo do serviço: ").strip()
+    listar_servicos_cli(pesquisar_servicos(termo))
+
+
+def editar_servico_cli():
+    try:
+        servico_id = int(input("ID do serviço: ").strip())
+    except ValueError:
+        print("ID inválido.")
+        return
+    atual = obter_detalhes_servico(servico_id)
+    if not atual:
+        print("Serviço não encontrado.")
+        return
+    atual = dict(atual)
+    campos = {
+        "nome": pedir_texto("Nome", atual["nome"], obrigatorio=True),
+        "categoria": pedir_texto("Categoria", atual["categoria"]),
+        "descricao": pedir_texto("Descrição", atual["descricao"], obrigatorio=True),
+        "agendamento": pedir_texto("Como agendar", atual["agendamento"]),
+        "orcamento": pedir_texto("Como obter orçamento", atual["orcamento"]),
+    }
+    print("Serviço atualizado!" if editar_servico(servico_id, **campos) else "Não foi possível atualizar.")
+
+
+def arquivar_servico_cli():
+    try:
+        servico_id = int(input("ID do serviço: ").strip())
+    except ValueError:
+        print("ID inválido.")
+        return
+    servico = obter_detalhes_servico(servico_id)
+    if not servico:
+        print("Serviço não encontrado.")
+        return
+    print(f"Serviço: {servico['nome']}")
+    if input("Digite SIM para arquivar: ").strip() == "SIM":
+        print("Serviço arquivado." if arquivar_servico(servico_id) else "Não foi possível arquivar.")
+    else:
+        print("Operação cancelada.")
+
+
+def restaurar_servico_cli():
+    arquivados = listar_servicos_arquivados()
+    print("\n--- SERVIÇOS ARQUIVADOS ---")
+    if not arquivados:
+        print("Não existem serviços arquivados.")
+        return
+    for servico in arquivados:
+        print(f"ID: {servico['id']} | {servico['nome']}")
+    try:
+        servico_id = int(input("ID que deseja restaurar: ").strip())
+    except ValueError:
+        print("ID inválido.")
+        return
+    print("Serviço restaurado!" if recuperar_servico(servico_id) else "Serviço não encontrado nos arquivados.")
+
+
 def listar():
     produtos = [dict(p) for p in listar_catalogo()]
     print("\n--- PRODUTOS ATIVOS ---")
@@ -391,6 +492,7 @@ def restaurar():
 
 
 def menu():
+    inicializar_banco()
     while True:
         print("""
 ========== GERENCIADOR DE PRODUTOS ==========
@@ -403,6 +505,12 @@ def menu():
 6 - Arquivar produto
 7 - Restaurar produto
 8 - Atualizar descrição pesquisando na internet
+9 - Cadastrar serviço
+10 - Listar serviços
+11 - Pesquisar serviço
+12 - Editar serviço
+13 - Arquivar serviço
+14 - Restaurar serviço
 0 - Sair
 
 =============================================
@@ -425,6 +533,18 @@ def menu():
                 restaurar()
             elif opcao == "8":
                 atualizar_descricao_pesquisando()
+            elif opcao == "9":
+                cadastrar_servico_manual()
+            elif opcao == "10":
+                listar_servicos_cli()
+            elif opcao == "11":
+                pesquisar_servico_cli()
+            elif opcao == "12":
+                editar_servico_cli()
+            elif opcao == "13":
+                arquivar_servico_cli()
+            elif opcao == "14":
+                restaurar_servico_cli()
             elif opcao == "0":
                 break
             else:

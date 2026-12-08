@@ -42,6 +42,8 @@ def processar_mensagem(
     mensagem_id,
     *,
     titulo_anuncio=None,
+    usar_historico=True,
+    limite_historico=None,
     gerador=gerar_resposta,
 ):
     """Processa uma entrada exatamente uma vez e cria uma tarefa de envio.
@@ -69,7 +71,14 @@ def processar_mensagem(
             motivo="mensagem_ja_reivindicada_ou_processada",
         )
 
-    historico = obter_historico_conversa(conversa_id, excluir_id=mensagem_id)
+    historico = (
+        obter_historico_conversa(
+            conversa_id,
+            limite=limite_historico,
+            excluir_id=mensagem_id,
+        )
+        if usar_historico else []
+    )
     try:
         if titulo_anuncio:
             resposta = gerador(
@@ -103,6 +112,8 @@ def receber_e_processar(
     origem="canal",
     canal_timestamp=None,
     titulo_anuncio=None,
+    usar_historico=True,
+    limite_historico=None,
     gerador=gerar_resposta,
 ):
     mensagem_id, criada = registrar_entrada(
@@ -119,6 +130,8 @@ def receber_e_processar(
                 conversa_id,
                 mensagem_id,
                 titulo_anuncio=titulo_anuncio,
+                usar_historico=usar_historico,
+                limite_historico=limite_historico,
                 gerador=gerador,
             )
             return ResultadoProcessamento(
@@ -139,6 +152,8 @@ def receber_e_processar(
         conversa_id,
         mensagem_id,
         titulo_anuncio=titulo_anuncio,
+        usar_historico=usar_historico,
+        limite_historico=limite_historico,
         gerador=gerador,
     )
     return ResultadoProcessamento(

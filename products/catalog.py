@@ -7,7 +7,15 @@ from database.database import (
     atualizar_produto as db_atualizar,
     arquivar_produto as db_arquivar,
     listar_arquivados as db_arquivados,
-    restaurar_produto as db_restaurar
+    restaurar_produto as db_restaurar,
+    cadastrar_servico as db_cadastrar_servico,
+    listar_servicos as db_listar_servicos,
+    buscar_servicos as db_buscar_servicos,
+    obter_servico as db_obter_servico,
+    atualizar_servico as db_atualizar_servico,
+    arquivar_servico as db_arquivar_servico,
+    listar_servicos_arquivados as db_servicos_arquivados,
+    restaurar_servico as db_restaurar_servico,
 )
 
 
@@ -44,6 +52,38 @@ def listar_excluidos():
 
 def recuperar_produto(produto_id):
     return db_restaurar(produto_id)
+
+
+def adicionar_servico(**dados):
+    return db_cadastrar_servico(**dados)
+
+
+def listar_servicos():
+    return db_listar_servicos()
+
+
+def pesquisar_servicos(termo):
+    return db_buscar_servicos(termo)
+
+
+def obter_detalhes_servico(servico_id):
+    return db_obter_servico(servico_id)
+
+
+def editar_servico(servico_id, **campos):
+    return db_atualizar_servico(servico_id, **campos)
+
+
+def arquivar_servico(servico_id):
+    return db_arquivar_servico(servico_id)
+
+
+def listar_servicos_arquivados():
+    return db_servicos_arquivados()
+
+
+def recuperar_servico(servico_id):
+    return db_restaurar_servico(servico_id)
 
 
 def formatar_preco(valor):

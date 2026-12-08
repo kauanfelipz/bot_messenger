@@ -29,14 +29,15 @@ from browser.marketplace import (
 )
 from database.database import (
     conversa_pode_automatizar,
+    confirmar_outbox_enviada,
     criar_conversa,
     inicializar_banco,
     listar_conversas_cliente,
     listar_outbox_para_recuperacao,
-    marcar_outbox_enviada,
     marcar_outbox_falha,
     marcar_outbox_revisao,
     obter_historico_conversa,
+    obter_resposta_assistente_da_outbox,
     atualizar_outbox_texto,
     registrar_cliente,
     reabrir_outbox_para_envio,
@@ -52,7 +53,6 @@ SELETOR_COMPOSER = 'div[role="textbox"][contenteditable="true"]'
 PREFIXO_COMPOSER = "Escrever para "
 INTERVALO_POLL_SEGUNDOS = round(random.uniform(4, 10), 2)
 INTERVALO_POLL_CAIXA_SEGUNDOS = round(random.uniform(8,15), 2)
-LIMITE_HISTORICO_INICIAL = 40
 ATRASO_DIGITACAO_MS = round(random.uniform(60, 109), 2)  # efeito visual de digitação sequencial, em ritmo fixo
 # Pausas operacionais fixas para a página estabilizar e o fluxo não atravessar
 # conversas em sequência sem dar tempo de ler/carregar o conteúdo.
@@ -101,8 +101,12 @@ class ConversaInbox:
     idade_segundos: int | None = None
 
     @property
-    def dentro_janela_48h(self) -> bool:
-        return self.idade_segundos is not None and self.idade_segundos < 48 * 60 * 60
+    def dentro_janela_12h(self) -> bool:
+        return self.idade_segundos is not None and self.idade_segundos < 12 * 60 * 60
+
+    @property
+    def dentro_janela_2h(self) -> bool:
+        return self.idade_segundos is not None and self.idade_segundos < 2 * 60 * 60
 
 
 def interpretar_aria_label(aria_label: Optional[str]) -> Optional[MensagemVisivel]:
@@ -174,6 +178,23 @@ def ler_mensagens_visiveis(pagina) -> list[MensagemVisivel]:
             mensagens.append(mensagem)
 
     return mensagens
+
+
+def ler_mensagens_recentes_visiveis(
+    pagina, limite: int = 6
+) -> list[MensagemVisivel]:
+    """Lê uma janela curta do DOM para contexto, sem percorrer o histórico todo."""
+    elementos = pagina.locator(SELETOR_MENSAGENS)
+    total = elementos.count()
+    mensagens = []
+    inicio = max(0, total - max(1, limite))
+    for indice in range(total - 1, inicio - 1, -1):
+        mensagem = interpretar_aria_label(
+            elementos.nth(indice).get_attribute("aria-label")
+        )
+        if mensagem:
+            mensagens.append(mensagem)
+    return list(reversed(mensagens))
 
 
 def _extrair_texto_elemento(elemento) -> list[str]:
@@ -383,7 +404,9 @@ def _resetar_scroll_lista_inbox(pagina) -> None:
         pass
 
 
-def listar_conversas_inbox(pagina) -> list[ConversaInbox]:
+def listar_conversas_inbox(
+    pagina, *, rolar_toda_lista: bool = True
+) -> list[ConversaInbox]:
     """Lê conversas visíveis na caixa sem manter handles após navegação."""
     conversas: list[ConversaInbox] = []
     chaves: set[str] = set()
@@ -402,8 +425,9 @@ def listar_conversas_inbox(pagina) -> list[ConversaInbox]:
     except Exception:
         pass
 
-    _resetar_scroll_lista_inbox(pagina)
-    pagina.wait_for_timeout(300)
+    if rolar_toda_lista:
+        _resetar_scroll_lista_inbox(pagina)
+        pagina.wait_for_timeout(300)
 
     def coletar_itens_visiveis() -> int:
         novos = 0
@@ -441,18 +465,19 @@ def listar_conversas_inbox(pagina) -> list[ConversaInbox]:
         return novos
 
     coletar_itens_visiveis()
-    ciclos_sem_novos = 0
-    for _ in range(24):
-        if not _rolar_lista_inbox(pagina):
-            break
-        pagina.wait_for_timeout(350)
-        novos = coletar_itens_visiveis()
-        ciclos_sem_novos = ciclos_sem_novos + 1 if not novos else 0
-        # A lista pode aumentar seu scrollHeight mesmo quando não há mais
-        # conversas novas. Duas telas sem novos hrefs são suficientes para
-        # encerrar a varredura e evitar espera indefinida.
-        if ciclos_sem_novos >= 2:
-            break
+    if rolar_toda_lista:
+        ciclos_sem_novos = 0
+        for _ in range(24):
+            if not _rolar_lista_inbox(pagina):
+                break
+            pagina.wait_for_timeout(350)
+            novos = coletar_itens_visiveis()
+            ciclos_sem_novos = ciclos_sem_novos + 1 if not novos else 0
+            # A lista pode aumentar seu scrollHeight mesmo sem novos links.
+            # Duas telas sem conversas novas encerram esta varredura completa.
+            if ciclos_sem_novos >= 2:
+                break
+        _resetar_scroll_lista_inbox(pagina)
 
     # Algumas versões da interface não deixam href no item da lista. Só
     # tentamos os papéis genéricos se não encontramos nenhum link confiável;
@@ -640,7 +665,9 @@ def processar_mensagens_iniciais(
     mensagens: list[MensagemVisivel],
     titulo_anuncio=None,
     auto_enviar=AUTO_ENVIAR_RESPOSTAS,
-) -> None:
+    somente_ultima=False,
+    usar_historico=True,
+) -> bool:
     """Importa contexto e responde mensagens pendentes já presentes no DOM.
 
     O Messenger não expõe de forma confiável um ``unread`` estável nos
@@ -648,8 +675,6 @@ def processar_mensagens_iniciais(
     somente quando aparece depois da última mensagem do vendedor. Isso evita
     responder novamente todo o histórico antigo da conversa.
     """
-    mensagens = mensagens[-LIMITE_HISTORICO_INICIAL:]
-
     # Ao abrir uma conversa, o DOM pode conter várias mensagens do cliente
     # consecutivas. Elas não são várias notificações novas: normalmente são
     # partes do histórico que ficou sem resposta. Processar todas gera uma
@@ -667,6 +692,7 @@ def processar_mensagens_iniciais(
     ]
     indice_a_processar = pendentes[-1] if pendentes else None
 
+    sem_falha = True
     for indice, mensagem in enumerate(mensagens):
         if mensagem.role == "assistant":
             salvar_mensagem(
@@ -697,6 +723,8 @@ def processar_mensagens_iniciais(
                 external_id=mensagem.chave,
                 origem="facebook_marketplace",
                 titulo_anuncio=titulo_anuncio,
+                usar_historico=usar_historico,
+                limite_historico=None,
             )
             if resultado.resposta and resultado.outbox_id:
                 print(f"Resposta gerada e colocada na outbox #{resultado.outbox_id}.")
@@ -712,9 +740,12 @@ def processar_mensagens_iniciais(
             else:
                 print(f"Mensagem não enviada: {resultado.motivo or 'sem resposta gerada'}.")
         except IAIndisponivelError as erro:
+            sem_falha = False
             print(f"Gemini indisponível para mensagem inicial: {erro}")
         except Exception as erro:
+            sem_falha = False
             print(f"Erro ao processar mensagem inicial: {erro}")
+    return sem_falha
 
 
 def normalizar_texto(texto: str) -> str:
@@ -758,23 +789,59 @@ def _localizar_resposta_no_dom(
     return None
 
 
+def _localizar_resposta_apos_origem(
+    pagina, texto_origem: str | None
+) -> MensagemVisivel | None:
+    """Localiza qualquer resposta do vendedor posterior à entrada da outbox."""
+    if not texto_origem:
+        return None
+    mensagens = ler_mensagens_visiveis(pagina)
+    origem_normalizada = normalizar_texto(texto_origem)
+    indice_origem = next(
+        (
+            indice
+            for indice in range(len(mensagens) - 1, -1, -1)
+            if mensagens[indice].role == "user"
+            and normalizar_texto(mensagens[indice].texto) == origem_normalizada
+        ),
+        None,
+    )
+    if indice_origem is None:
+        return None
+    return next(
+        (
+            mensagem for mensagem in mensagens[indice_origem + 1:]
+            if mensagem.role == "assistant"
+        ),
+        None,
+    )
+
+
 def _registrar_outbox_ja_enviada(
     pagina, conversa_id: str, outbox_id: int, resposta: str,
     texto_origem: str | None = None,
 ) -> bool:
     """Reconcilia a outbox quando a resposta aparece após a entrada de origem."""
+    resposta_local = obter_resposta_assistente_da_outbox(outbox_id)
+    if resposta_local:
+        confirmar_outbox_enviada(outbox_id, resposta_local["external_id"])
+        print(f"Outbox #{outbox_id}: já havia resposta no histórico local; item removido.")
+        return True
+
     mensagem = _localizar_resposta_no_dom(pagina, resposta, texto_origem)
+    if mensagem is None:
+        mensagem = _localizar_resposta_apos_origem(pagina, texto_origem)
     if mensagem is None:
         return False
     salvar_mensagem(
         conversa_id,
         "assistant",
-        resposta,
+        mensagem.texto,
         external_id=mensagem.chave,
         origem="facebook_marketplace",
     )
-    marcar_outbox_enviada(outbox_id, mensagem.chave)
-    print(f"Outbox #{outbox_id}: a resposta já estava no histórico; registrada como enviada.")
+    confirmar_outbox_enviada(outbox_id, mensagem.chave)
+    print(f"Outbox #{outbox_id}: encontrei uma resposta após a mensagem original; item removido.")
     return True
 
 
@@ -787,7 +854,7 @@ def _refazer_resposta_outbox(
     if not texto_origem:
         print("Não há mensagem original suficiente para refazer a resposta.")
         return None
-    historico = obter_historico_conversa(conversa_id, limite=20)
+    historico = obter_historico_conversa(conversa_id)
     historico_dict = [dict(item) for item in historico]
     nova_resposta = gerar_resposta(
         texto_origem,
@@ -907,7 +974,7 @@ def enviar_com_confirmacao(
             external_id=mensagem_confirmada.chave,
             origem="facebook_marketplace",
         )
-        marcar_outbox_enviada(outbox_id, mensagem_confirmada.chave)
+        confirmar_outbox_enviada(outbox_id, mensagem_confirmada.chave)
         print("Resposta enviada e histórico atualizado.")
         return True
 
@@ -1094,10 +1161,10 @@ def recuperar_outbox_pendente(pagina, *, auto_enviar=None) -> None:
                 ):
                     continue
 
-                if not conversa_inbox.dentro_janela_48h:
+                if not conversa_inbox.dentro_janela_12h:
                     print(
                         f"Outbox #{item['id']} preservada: a conversa está fora "
-                        "da janela operacional de 48 horas ou sem horário verificável."
+                        "da janela operacional permitida ou sem horário verificável."
                     )
                     continue
 
@@ -1126,7 +1193,10 @@ def ler_comando_console() -> str | None:
     return sys.stdin.readline().strip().casefold()
 
 
-def preparar_conversa_aberta(pagina, *, auto_enviar=None) -> tuple[str, str, str | None]:
+def preparar_conversa_aberta(
+    pagina, *, auto_enviar=None, somente_ultima=False,
+    usar_historico=True, retomar_outbox=True,
+) -> tuple[str, str, str | None, bool]:
     """Importa e processa o estado atual da conversa aberta uma única vez."""
     try:
         pagina.locator(SELETOR_COMPOSER).first.wait_for(timeout=30_000)
@@ -1142,43 +1212,67 @@ def preparar_conversa_aberta(pagina, *, auto_enviar=None) -> tuple[str, str, str
     print(f"Anúncio relacionado: {titulo_anuncio or 'não identificado'}")
     print(f"Conversa local: {conversa_id}")
 
-    mensagens_iniciais = ler_mensagens_visiveis(pagina)
+    mensagens_iniciais = (
+        ler_mensagens_recentes_visiveis(pagina)
+        if somente_ultima else ler_mensagens_visiveis(pagina)
+    )
     pagina.wait_for_timeout(ATRASO_APOS_LEITURA_MS)
-    processar_mensagens_iniciais(
+    processamento_ok = processar_mensagens_iniciais(
         pagina,
         conversa_id,
         mensagens_iniciais,
         titulo_anuncio,
         auto_enviar=auto_enviar,
+        somente_ultima=somente_ultima,
+        usar_historico=usar_historico,
     )
-    retomar_outbox_da_conversa(
-        pagina,
-        conversa_id,
-        auto_enviar=auto_enviar,
-    )
-    return conversa_id, nome_cliente, titulo_anuncio
+    if retomar_outbox:
+        retomar_outbox_da_conversa(
+            pagina,
+            conversa_id,
+            auto_enviar=auto_enviar,
+        )
+    return conversa_id, nome_cliente, titulo_anuncio, processamento_ok
 
 
-def processar_conversa_aberta(pagina, *, auto_enviar=None) -> bool:
+def processar_conversa_aberta(
+    pagina, *, auto_enviar=None, somente_ultima=False,
+    usar_historico=True, retomar_outbox=True,
+) -> bool:
     """Processa uma conversa aberta e devolve ao chamador o estado local."""
-    preparar_conversa_aberta(pagina, auto_enviar=auto_enviar)
-    return True
+    _conversa_id, _nome_cliente, _titulo_anuncio, processamento_ok = (
+        preparar_conversa_aberta(
+            pagina,
+            auto_enviar=auto_enviar,
+            somente_ultima=somente_ultima,
+            usar_historico=usar_historico,
+            retomar_outbox=retomar_outbox,
+        )
+    )
+    return processamento_ok
 
 
-def monitorar_inbox(pagina) -> None:
+def monitorar_inbox(pagina, *, somente_novas=True) -> None:
     """Varre a caixa e atende conversas sem exigir abertura manual.
 
-    O estado ``assinatura`` de cada item evita reabrir a mesma conversa em
-    loop. Quando o preview, o marcador de não lida ou o conteúdo do item muda,
-    a conversa volta para a fila. A primeira varredura visita os itens
-    visíveis para atender mensagens antigas que já chegaram antes do bot.
+    O estado ``assinatura`` evita reabrir a mesma conversa em loop. Por padrão,
+    a primeira varredura apenas memoriza a caixa e o bot atende mensagens que
+    chegarem depois de entrar em espera. ``somente_novas=False`` habilita a
+    recuperação do backlog anterior.
     """
     auto_enviar = AUTO_ENVIAR_RESPOSTAS
     assinaturas_vistas: dict[str, str] = {}
+    proxima_tentativa: dict[str, float] = {}
     ultimo_status = None
+    baseline_pronto = not somente_novas
+    primeira_listagem = True
 
-    print("\nRecuperando respostas já guardadas na outbox...")
-    recuperar_outbox_pendente(pagina, auto_enviar=auto_enviar)
+    if somente_novas:
+        print("\nModo standby: vou aguardar mensagens novas e ignorar o histórico atual.")
+        print("Respostas antigas da outbox ficam guardadas; use [r] para recuperá-las manualmente.")
+    else:
+        print("\nRecuperando respostas já guardadas na outbox...")
+        recuperar_outbox_pendente(pagina, auto_enviar=auto_enviar)
 
     print("\nMonitoramento automático da caixa do Marketplace iniciado.")
     print("Comandos: [p] pausar automático | [a] ativar automático | [r] recuperar outbox | [s] sair.\n")
@@ -1205,13 +1299,20 @@ def monitorar_inbox(pagina) -> None:
 
         try:
             voltar_para_inbox(pagina)
-            conversas = listar_conversas_inbox(pagina)
+            conversas = listar_conversas_inbox(
+                pagina,
+                rolar_toda_lista=primeira_listagem,
+            )
+            primeira_listagem = False
         except Exception as erro:
             print(f"Falha ao ler a caixa do Marketplace: {erro}")
             time.sleep(INTERVALO_POLL_CAIXA_SEGUNDOS)
             continue
 
         if not conversas:
+            if not baseline_pronto:
+                baseline_pronto = True
+                print("Standby ativo: a caixa estava vazia; aguardando novas mensagens.")
             if ultimo_status != "vazia":
                 print(
                     "Nenhuma conversa encontrada na caixa. "
@@ -1222,15 +1323,37 @@ def monitorar_inbox(pagina) -> None:
             continue
 
         ultimo_status = "com conversas"
-        fila = [
-            conversa
-            for conversa in conversas
-            if conversa.dentro_janela_48h
-            and assinaturas_vistas.get(conversa.chave) != conversa.assinatura
-        ]
+        if not baseline_pronto:
+            assinaturas_vistas.update(
+                {conversa.chave: conversa.assinatura for conversa in conversas}
+            )
+            baseline_pronto = True
+            fila = [
+                conversa for conversa in conversas
+                if conversa.dentro_janela_2h
+            ]
+            print(
+                f"Standby ativo: {len(fila)} conversas com atividade recente; "
+                f"{len(conversas) - len(fila)} fora da janela ignoradas."
+            )
+        else:
+            fila = [
+                conversa
+                for conversa in conversas
+                if (
+                    conversa.dentro_janela_2h
+                    if somente_novas else conversa.dentro_janela_12h
+                )
+                and assinaturas_vistas.get(conversa.chave) != conversa.assinatura
+                and time.monotonic() >= proxima_tentativa.get(conversa.chave, 0)
+            ]
 
         for conversa in conversas:
-            if not conversa.dentro_janela_48h:
+            dentro_janela = (
+                conversa.dentro_janela_2h
+                if somente_novas else conversa.dentro_janela_12h
+            )
+            if not dentro_janela:
                 # Memoriza a assinatura para não tentar abrir uma conversa
                 # antiga/sem data a cada ciclo. Se chegar mensagem nova, o
                 # preview e a assinatura mudam; a nova data será reavaliada.
@@ -1257,18 +1380,28 @@ def monitorar_inbox(pagina) -> None:
             print(f"\nAbrindo conversa detectada: {conversa.rotulo}")
             try:
                 abrir_conversa_inbox(pagina, conversa)
-                processar_conversa_aberta(pagina, auto_enviar=auto_enviar)
-                assinaturas_vistas[conversa.chave] = conversa.assinatura
+                if processar_conversa_aberta(
+                    pagina,
+                    auto_enviar=auto_enviar,
+                    somente_ultima=somente_novas,
+                    usar_historico=True,
+                    retomar_outbox=not somente_novas,
+                ):
+                    assinaturas_vistas[conversa.chave] = conversa.assinatura
+                    proxima_tentativa.pop(conversa.chave, None)
+                else:
+                    # Uma falha nessa conversa não deve removê-la da fila
+                    # permanentemente. Reavaliamos depois de um intervalo,
+                    # enquanto o monitor continua atendendo as demais.
+                    proxima_tentativa[conversa.chave] = time.monotonic() + 60
             except IAIndisponivelError as erro:
                 print(f"Gemini indisponível: {erro}")
-                # Não marca como concluída: a conversa será tentada novamente
-                # quando a chave voltar a responder.
+                proxima_tentativa[conversa.chave] = time.monotonic() + 60
             except Exception as erro:
                 print(f"Falha ao atender a conversa {conversa.rotulo}: {erro}")
-                # Erros de uma conversa não podem derrubar o monitor inteiro.
-                # Marcamos a assinatura para não abrir em loop a cada 4 s;
-                # uma alteração no preview a coloca novamente na fila.
-                assinaturas_vistas[conversa.chave] = conversa.assinatura
+                # Falhas transitórias não viram conversas concluídas: tenta
+                # novamente mais tarde sem bloquear o restante da inbox.
+                proxima_tentativa[conversa.chave] = time.monotonic() + 60
             finally:
                 try:
                     voltar_para_inbox(pagina)
@@ -1299,7 +1432,7 @@ def monitorar_conversa(pagina) -> None:
 
     mensagens_iniciais = ler_mensagens_visiveis(pagina)
     auto_enviar = AUTO_ENVIAR_RESPOSTAS
-    processar_mensagens_iniciais(
+    processamento_inicial_ok = processar_mensagens_iniciais(
         pagina,
         conversa_id,
         mensagens_iniciais,
@@ -1310,6 +1443,17 @@ def monitorar_conversa(pagina) -> None:
     # As mensagens presentes ao iniciar são tratadas como histórico, não como
     # novas mensagens a responder. Só mensagens que surgirem depois serão lidas.
     mensagens_vistas = {mensagem.chave for mensagem in mensagens_iniciais}
+    if not processamento_inicial_ok:
+        ultimo_assistente = max(
+            (i for i, item in enumerate(mensagens_iniciais) if item.role == "assistant"),
+            default=-1,
+        )
+        pendentes = [
+            item for i, item in enumerate(mensagens_iniciais)
+            if i > ultimo_assistente and item.role == "user"
+        ]
+        if pendentes:
+            mensagens_vistas.discard(pendentes[-1].chave)
 
     titulo_inicial = pagina.locator(SELETOR_COMPOSER).first.get_attribute("aria-label")
     retomar_outbox_da_conversa(pagina, conversa_id)
@@ -1387,6 +1531,7 @@ def monitorar_conversa(pagina) -> None:
 def main() -> None:
     global MODO_SOMENTE_LEITURA
     MODO_SOMENTE_LEITURA = "--somente-leitura" in sys.argv
+    processar_pendentes_iniciais = "--processar-pendentes-iniciais" in sys.argv
     inicializar_banco()
     playwright = None
     contexto = None
@@ -1395,7 +1540,10 @@ def main() -> None:
         playwright, contexto, pagina = iniciar_sessao_marketplace()
         if MODO_SOMENTE_LEITURA:
             print("Modo somente leitura ativo: nenhuma mensagem será enviada.\n")
-        monitorar_inbox(pagina)
+        monitorar_inbox(
+            pagina,
+            somente_novas=not processar_pendentes_iniciais,
+        )
 
     except KeyboardInterrupt:
         print("\nMonitoramento encerrado pelo usuário.")
