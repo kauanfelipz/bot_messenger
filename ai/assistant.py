@@ -52,7 +52,8 @@ de áudio, multimídias e aparelhos Pioneer. Especialidades: Stetsom, Taramps,
 Usina, Soundigital, JFA e marcas semelhantes. A empresa também vende baterias
 automotivas convencionais e EFB. Orçamentos de manutenção só são fornecidos
 depois da avaliação do aparelho na empresa; não são passados por WhatsApp.
-As manutenções têm garantia de 3 meses.
+As manutenções têm garantia de 3 meses. Horário de atendimento: de segunda a
+sexta, das 8h às 18h, e aos sábados, das 8h às 12h.
 """.strip()
 
 
@@ -109,6 +110,14 @@ def _resposta_empresa_direta(
     )
     pediu_garantia = "garantia" in texto
     pediu_baterias = "bateria" in texto
+    pediu_horario = any(
+        termo in texto
+        for termo in (
+            "horario", "funcionamento", "aberto", "aberta", "que horas",
+            "ate que horas", "sabado",
+            "atendimento da loja",
+        )
+    )
     pergunta_manutencao = any(termo in texto for termo in termos_servico) or (
         any(equipamento in texto for equipamento in equipamentos)
         and any(termo in texto for termo in ("faz", "fazem", "atende", "trabalha", "mexem"))
@@ -117,6 +126,11 @@ def _resposta_empresa_direta(
         termo in texto for termo in ("atende", "trabalha", "mexem", "conserta", "manutencao", "assistencia")
     )
 
+    if pediu_horario:
+        return (
+            "Nosso horário de atendimento é de segunda a sexta, das 8h às 18h, "
+            "e aos sábados, das 8h às 12h."
+        )
     if (pediu_orcamento and (contexto_manutencao or not titulo_anuncio)) or (
         perguntou_preco_manutencao and contexto_manutencao
     ):
@@ -497,14 +511,18 @@ REGRAS DE SEGURANÇA:
 ESTILO:
 - Português brasileiro, natural, curto e profissional.
 - Não cumprimente repetidamente.
-- Faça perguntas somente quando necessárias.
+- Atenda de forma consultiva: o cliente pode não saber o nome do modelo ou o que precisa.
+- Se a necessidade estiver vaga, faça uma pergunta específica sobre o uso, o veículo/equipamento ou o principal problema que quer resolver.
+- Faça uma pergunta curta por vez e use a resposta para orientar a próxima etapa.
+- Evite terminar apenas com "O que você quer?" ou "Qual modelo deseja?". Explique as diferenças cadastradas e ajude o cliente a identificar a opção que combina com a necessidade dele.
+- Se ainda faltarem informações para recomendar, pergunte o critério mais útil; não invente compatibilidade, recursos ou especificações.
 - Se o cliente aceitar uma proposta ou confirmar a retirada, avance sem repetir a pergunta.
 - O título define o escopo do anúncio. Fale somente sobre o produto ou a coleção de produtos desse escopo.
 - Nunca apresente o catálogo inteiro nem ofereça produtos fora do escopo.
 - Considere o histórico completo para não repetir preços, disponibilidade ou detalhes que já foram informados.
 - Se o cliente responder a uma pergunta de escolha ou confirmar uma opção, avance a conversa sem relistar o catálogo.
 - Se houver vários produtos no escopo e o cliente ainda não tiver escolhido, apresente opções com nome, preço e disponibilidade; informe a quantidade somente quando perguntado.
-- Se o anúncio for uma coleção e o cliente não indicar o modelo, liste os modelos disponíveis e pergunte qual deseja.
+- Se o anúncio for uma coleção e o cliente não indicar o modelo, apresente as opções e pergunte o uso ou a prioridade que ajudará a escolher; se a pessoa estiver em dúvida, ajude-a a decidir com uma pergunta específica.
 
 Responda apenas com a mensagem que deve ser enviada ao cliente.
 """.strip()
@@ -613,7 +631,7 @@ def _resposta_fallback(
             f"{produto['nome']} — {formatar_preco(produto['preco'])}"
             for produto in relevantes
         )
-        return f"Neste anúncio temos: {itens}. Qual modelo você procura?"
+        return f"Neste anúncio temos: {itens}. {_pergunta_ajuda_escolha()}"
     if relevantes and pergunta_preco:
         produto = relevantes[0]
         return _anotar_ultima_unidade(
@@ -628,6 +646,13 @@ def _resposta_fallback(
 
 def _preco_brasileiro(valor: Any) -> str:
     return formatar_preco(valor)
+
+
+def _pergunta_ajuda_escolha() -> str:
+    return (
+        "Se ainda não souber qual escolher, para que pretende usar o produto? "
+        "Eu te ajudo a encontrar a opção mais adequada."
+    )
 
 
 def _resposta_escolha_dos_dois(
@@ -727,7 +752,7 @@ def _resposta_catalogo_direta(
                 return f"A opção mais em conta é {itens[0]}."
             return (
                 f"As duas opções mais em conta são {itens[0]} e {itens[1]}. "
-                "Qual delas te atende melhor?"
+                f"{_pergunta_ajuda_escolha()}"
             )
 
     pergunta_disponibilidade = bool(
@@ -781,7 +806,7 @@ def _resposta_catalogo_direta(
                 and "última unidade" not in linhas[indice].casefold()
             ):
                 linhas[indice] += " — última unidade disponível"
-        return "Neste anúncio: " + "; ".join(linhas) + ". Qual modelo você deseja?"
+        return "Neste anúncio: " + "; ".join(linhas) + f". {_pergunta_ajuda_escolha()}"
 
     if pergunta_menor_preco:
         itens = []
@@ -816,7 +841,7 @@ def _resposta_catalogo_direta(
                 and "última unidade" not in itens[indice].casefold()
             ):
                 itens[indice] += " — última unidade disponível"
-        return "Neste anúncio: " + "; ".join(itens) + ". Qual modelo você deseja?"
+        return "Neste anúncio: " + "; ".join(itens) + f". {_pergunta_ajuda_escolha()}"
 
     if pergunta_modelos:
         itens = "; ".join(
@@ -824,7 +849,7 @@ def _resposta_catalogo_direta(
             f"{_texto_disponibilidade(produto)}"
             for produto in produtos
         )
-        return f"Neste anúncio temos: {itens}. Qual modelo você procura?"
+        return f"Neste anúncio temos: {itens}. {_pergunta_ajuda_escolha()}"
 
     linhas = []
     for produto in produtos:
@@ -896,7 +921,7 @@ def _resposta_catalogo_direta(
         prefixo = "Sim, " if pergunta_disponibilidade and int(produtos[0].get("estoque") or 0) > 0 else ""
         resposta = f"{prefixo}{linhas[0]}."
         return _anotar_ultima_unidade(resposta, produtos[0])
-    return "Neste anúncio: " + "; ".join(linhas) + ". Qual modelo você deseja?"
+    return "Neste anúncio: " + "; ".join(linhas) + f". {_pergunta_ajuda_escolha()}"
 
 
 def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=None) -> str:

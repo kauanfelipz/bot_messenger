@@ -78,6 +78,9 @@ multimídias e aparelhos Pioneer; especialização em Stetsom, Taramps, Usina,
 Soundigital e JFA; venda de baterias automotivas convencionais e EFB.
 Orçamentos de manutenção são feitos após avaliar o aparelho na empresa, não
 por WhatsApp. A garantia de três meses vale para as manutenções.
+O horário de atendimento é de segunda a sexta, das 8h às 18h, e aos sábados,
+das 8h às 12h. A IA deve orientar clientes indecisos com perguntas curtas
+sobre uso e necessidade, sem exigir que saibam o nome do modelo.
 Serviços ficam em uma tabela própria, sem exigir preço ou estoque como um
 produto. No `catalogo_cli.py`, as opções 9–14 permitem cadastrar, listar,
 pesquisar, editar, arquivar e restaurar serviços.
