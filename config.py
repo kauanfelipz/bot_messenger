@@ -7,6 +7,10 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
+GEMINI_AUDIO_MODEL = os.getenv("GEMINI_AUDIO_MODEL", "").strip() or "gemini-2.5-flash"
+ATENDER_AUDIO_MESSENGER = os.getenv("ATENDER_AUDIO_MESSENGER", "").strip().casefold() in {
+    "1", "true", "sim", "s", "yes",
+}
 WHATSAPP_LOJA = os.getenv("WHATSAPP", "").strip()
 ENDERECO_LOJA = os.getenv("ENDERECO", "").strip()
 AUTO_ENVIAR_RESPOSTAS = (os.getenv("AUTO_ENVIAR_RESPOSTAS", "false").strip().casefold() in {"1", "true", "sim", "s", "yes"})

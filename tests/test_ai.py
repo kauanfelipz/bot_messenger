@@ -181,11 +181,62 @@ class AITestCase(unittest.TestCase):
             [
                 {"nome": "DS800x4 Taramps", "preco": 350, "estoque": 2},
                 {"nome": "Ts400x4 Taramps", "preco": 170, "estoque": 2},
+                {"nome": "Outro Taramps", "preco": 100, "estoque": 0},
             ],
         )
-        self.assertIn("DS800x4 Taramps", resposta)
-        self.assertIn("Ts400x4 Taramps", resposta)
-        self.assertIn("qual escolher", resposta.casefold())
+        self.assertEqual(resposta, "DS800x4 Taramps - R$ 350,00\nTs400x4 Taramps - R$ 170,00")
+
+    def test_saudacao_e_disponibilidade_generica_listam_so_os_produtos(self):
+        produtos = [
+            {"nome": "Pioneer DEH-6280BT", "preco": 549, "estoque": 2},
+            {"nome": "Pioneer Golfinho DEH-P6000UB", "preco": 897, "estoque": 1},
+        ]
+        esperada = "Pioneer DEH-6280BT - R$ 549,00\nPioneer Golfinho DEH-P6000UB - R$ 897,00"
+        for mensagem in ("Oi", "Tenho interesse!", "Ainda está disponível?"):
+            with self.subTest(mensagem=mensagem):
+                resposta = _resposta_catalogo_direta(mensagem, produtos)
+                self.assertEqual(resposta, esperada)
+
+    def test_modelo_parecido_mas_ausente_nao_mostra_a_lista(self):
+        produtos = [
+            {"nome": "Pioneer DEH-6280BT", "preco": 549, "estoque": 2},
+            {"nome": "Pioneer Golfinho DEH-P6000UB", "preco": 897, "estoque": 1},
+        ]
+        with patch("ai.assistant.obter_catalogo", return_value=produtos):
+            resposta = gerar_resposta(
+                "Tem o modelo Pioneer DEH-6289BT?", titulo_anuncio="Som Pioneer",
+                cliente=FakeClient(),
+            )
+        self.assertEqual(resposta, "Esse modelo não está disponível.")
+
+    def test_modelo_exato_responde_apenas_sobre_ele(self):
+        produtos = [
+            {"nome": "Pioneer DEH-6280BT", "preco": 549, "estoque": 2},
+            {"nome": "Pioneer Golfinho DEH-P6000UB", "preco": 897, "estoque": 1},
+        ]
+        with patch("ai.assistant.obter_catalogo", return_value=produtos):
+            for pergunta in ("Tem o 6280BT?", "Tem o modelo DEH 6280 BT?"):
+                with self.subTest(pergunta=pergunta):
+                    resposta = gerar_resposta(pergunta, titulo_anuncio="Som Pioneer", cliente=FakeClient())
+                    self.assertEqual(resposta, "Sim, Pioneer DEH-6280BT: disponível.")
+            resposta = gerar_resposta(
+                "Quanto custa o Golfinho no Pix?", titulo_anuncio="Som Pioneer", cliente=FakeClient(),
+            )
+            self.assertEqual(
+                resposta,
+                "Pioneer Golfinho DEH-P6000UB: R$ 852,15 no Pix — última unidade disponível.",
+            )
+
+    def test_cliente_pode_escolher_os_dois_modelos_depois_da_lista(self):
+        produtos = [
+            {"nome": "Pioneer DEH-6280BT", "preco": 549, "estoque": 2},
+            {"nome": "Pioneer Golfinho DEH-P6000UB", "preco": 897, "estoque": 1},
+        ]
+        historico = [{"role": "assistant", "text": _resposta_catalogo_direta("Oi", produtos)}]
+        with patch("ai.assistant.obter_catalogo", return_value=produtos):
+            resposta = gerar_resposta("Quero os dois", historico, titulo_anuncio="Som Pioneer")
+        self.assertIn("R$ 1.446,00 no cartão", resposta)
+        self.assertIn("R$ 1.373,70 no Pix/dinheiro", resposta)
 
     def test_menor_preco_usa_valor_de_negociacao_sem_ir_para_ia(self):
         resposta = _resposta_catalogo_direta(

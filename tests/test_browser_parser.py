@@ -1,7 +1,8 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+from browser import atendimento
 from browser.atendimento import (
     ConversaInbox,
     MensagemVisivel,
@@ -146,6 +147,31 @@ class BrowserParserTestCase(unittest.TestCase):
                 object(), "conv-1", [mensagem], "DS800x4 Taramps", auto_enviar=True
             )
         self.assertEqual(receber.call_args.kwargs["titulo_anuncio"], "DS800x4 Taramps")
+
+    def test_envia_lista_com_quebras_em_uma_unica_mensagem(self):
+        pagina = Mock()
+        composer = pagina.locator.return_value.first
+        resposta = "Pioneer DEH-6280BT - R$ 549,00\nPioneer Golfinho - R$ 897,00"
+        with (
+            patch.object(atendimento, "_registrar_outbox_ja_enviada", return_value=False),
+            patch.object(atendimento, "conversa_pode_automatizar", return_value=True),
+            patch.object(atendimento, "reivindicar_outbox", return_value=True),
+            patch.object(atendimento, "_localizar_resposta_no_dom"),
+            patch.object(atendimento, "salvar_mensagem"),
+            patch.object(atendimento, "confirmar_outbox_enviada"),
+            patch("builtins.print"),
+        ):
+            self.assertTrue(atendimento.enviar_com_confirmacao(
+                pagina, "conv-1", 1, resposta, auto_enviar=True,
+            ))
+        self.assertEqual(composer.method_calls, [
+            call.click(),
+            call.fill(""),
+            call.press_sequentially("Pioneer DEH-6280BT - R$ 549,00", delay=atendimento.ATRASO_DIGITACAO_MS),
+            call.press("Shift+Enter"),
+            call.press_sequentially("Pioneer Golfinho - R$ 897,00", delay=atendimento.ATRASO_DIGITACAO_MS),
+            call.press("Enter"),
+        ])
 
     def test_identifica_conversa_nao_lida_por_href_e_rotulo(self):
         item = interpretar_item_inbox(

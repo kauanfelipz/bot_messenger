@@ -4,16 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ai.assistant import gerar_resposta
+from ai.assistant import IAIndisponivelError, gerar_resposta
+from ai.transcricao import AudioInvalidoError, transcrever_audio
 from database.database import (
+    atualizar_texto_mensagem_em_processamento,
     conversa_pode_automatizar,
     enfileirar_resposta,
     marcar_mensagem_falha,
-    marcar_mensagem_processada,
     obter_historico_conversa,
     obter_mensagem,
     registrar_mensagem_recebida,
     reivindicar_mensagem,
+)
+
+ORIGEM_AUDIO_MESSENGER = "facebook_marketplace_audio"
+AUDIO_PENDENTE = "[Mensagem de áudio]"
+AUDIO_INCOMPREENSIVEL = "[Áudio incompreensível]"
+RESPOSTA_AUDIO_INCOMPREENSIVEL = (
+    "Não consegui entender o áudio. Pode enviar novamente ou escrever a mensagem, por favor?"
 )
 
 
@@ -45,6 +53,8 @@ def processar_mensagem(
     usar_historico=True,
     limite_historico=None,
     gerador=gerar_resposta,
+    carregar_audio=None,
+    reconciliar_por_id=False,
 ):
     """Processa uma entrada exatamente uma vez e cria uma tarefa de envio.
 
@@ -71,27 +81,35 @@ def processar_mensagem(
             motivo="mensagem_ja_reivindicada_ou_processada",
         )
 
-    historico = (
-        obter_historico_conversa(
-            conversa_id,
-            limite=limite_historico,
-            excluir_id=mensagem_id,
-        )
-        if usar_historico else []
-    )
+    eh_audio = mensagem["origem"] == ORIGEM_AUDIO_MESSENGER
     try:
-        if titulo_anuncio:
-            resposta = gerador(
-                mensagem["texto"],
-                historico,
-                titulo_anuncio=titulo_anuncio,
-            )
+        # Uma tentativa anterior pode ter gravado a transcrição entre a
+        # primeira leitura e a reivindicação desta tentativa.
+        texto = obter_mensagem(mensagem_id)["texto"] if eh_audio else mensagem["texto"]
+        if eh_audio and texto == AUDIO_PENDENTE:
+            if carregar_audio is None:
+                raise ValueError("Captura de áudio indisponível para esta mensagem.")
+            try:
+                texto = transcrever_audio(carregar_audio())
+            except AudioInvalidoError:
+                texto = AUDIO_INCOMPREENSIVEL
+            atualizar_texto_mensagem_em_processamento(mensagem_id, texto)
+
+        if eh_audio and texto == AUDIO_INCOMPREENSIVEL:
+            resposta = RESPOSTA_AUDIO_INCOMPREENSIVEL
         else:
-            # Mantém compatibilidade com geradores de teste/canais legados
-            # que ainda aceitam somente (mensagem, histórico).
-            resposta = gerador(mensagem["texto"], historico)
-        outbox_id = enfileirar_resposta(conversa_id, mensagem_id, resposta)
-        marcar_mensagem_processada(mensagem_id)
+            historico = (
+                obter_historico_conversa(
+                    conversa_id, limite=limite_historico, excluir_id=mensagem_id,
+                )
+                if usar_historico else []
+            )
+            contexto = {"titulo_anuncio": titulo_anuncio} if titulo_anuncio else {}
+            resposta = gerador(texto, historico, **contexto)
+        outbox_id = enfileirar_resposta(
+            conversa_id, mensagem_id, resposta, finalizar_mensagem=True,
+            reconciliar_por_id=eh_audio or reconciliar_por_id,
+        )
         return ResultadoProcessamento(
             mensagem_id=mensagem_id,
             criada=False,
@@ -100,6 +118,12 @@ def processar_mensagem(
             outbox_id=outbox_id,
         )
     except Exception as erro:
+        if eh_audio:
+            mensagem_segura = "Falha ao processar a mensagem de áudio."
+            marcar_mensagem_falha(mensagem_id, mensagem_segura)
+            if not isinstance(erro, IAIndisponivelError):
+                raise RuntimeError(mensagem_segura) from None
+            raise
         marcar_mensagem_falha(mensagem_id, str(erro))
         raise
 
@@ -115,6 +139,8 @@ def receber_e_processar(
     usar_historico=True,
     limite_historico=None,
     gerador=gerar_resposta,
+    carregar_audio=None,
+    reconciliar_por_id=False,
 ):
     mensagem_id, criada = registrar_entrada(
         conversa_id,
@@ -125,7 +151,11 @@ def receber_e_processar(
     )
     if not criada:
         existente = obter_mensagem(mensagem_id)
-        if existente and existente["status"] == "falha":
+        if existente and (
+            existente["status"] == "falha" or (
+                existente["status"] == "recebida" and origem == ORIGEM_AUDIO_MESSENGER
+            )
+        ):
             resultado = processar_mensagem(
                 conversa_id,
                 mensagem_id,
@@ -133,6 +163,8 @@ def receber_e_processar(
                 usar_historico=usar_historico,
                 limite_historico=limite_historico,
                 gerador=gerador,
+                carregar_audio=carregar_audio,
+                reconciliar_por_id=reconciliar_por_id,
             )
             return ResultadoProcessamento(
                 mensagem_id=mensagem_id,
@@ -155,6 +187,8 @@ def receber_e_processar(
         usar_historico=usar_historico,
         limite_historico=limite_historico,
         gerador=gerador,
+        carregar_audio=carregar_audio,
+        reconciliar_por_id=reconciliar_por_id,
     )
     return ResultadoProcessamento(
         mensagem_id=mensagem_id,

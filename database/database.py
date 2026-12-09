@@ -149,6 +149,7 @@ def inicializar_banco() -> None:
         _adicionar_coluna(db, "mensagens", "canal_timestamp TEXT")
         _adicionar_coluna(db, "mensagens", "processado_em DATETIME")
         _adicionar_coluna(db, "mensagens", "erro TEXT")
+        _adicionar_coluna(db, "mensagens", "resposta_outbox_id INTEGER")
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS negociacoes (
@@ -202,6 +203,7 @@ def inicializar_banco() -> None:
                 FOREIGN KEY(mensagem_origem_id) REFERENCES mensagens(id) ON DELETE SET NULL
             )
         """)
+        _adicionar_coluna(db, "outbox_respostas", "reconciliar_por_id INTEGER NOT NULL DEFAULT 0")
 
         # A versão inicial não tinha índice único. Consolida duplicatas antigas
         # antes de criar a restrição, preservando o primeiro cliente e
@@ -472,6 +474,7 @@ def registrar_mensagem_recebida(conversa_id, texto, *, external_id=None, origem=
         raise ValueError("Texto da mensagem obrigatório.")
     with conectar() as db:
         if external_id:
+            db.execute("BEGIN IMMEDIATE")
             existente = db.execute("SELECT id FROM mensagens WHERE conversa_id = ? AND external_id = ?", (conversa_id, external_id)).fetchone()
             if existente:
                 return existente["id"], False
@@ -502,6 +505,14 @@ def reivindicar_mensagem(mensagem_id):
     with conectar() as db:
         cursor = db.execute("UPDATE mensagens SET status = 'processando', erro = NULL WHERE id = ? AND status IN ('recebida', 'falha')", (mensagem_id,))
         return cursor.rowcount == 1
+
+
+def atualizar_texto_mensagem_em_processamento(mensagem_id, texto):
+    with conectar() as db:
+        db.execute(
+            "UPDATE mensagens SET texto = ? WHERE id = ? AND status = 'processando'",
+            (texto, mensagem_id),
+        )
 
 
 def marcar_mensagem_processada(mensagem_id):
@@ -687,15 +698,26 @@ def consultar_negociacao_ativa(conversa_id, produto_id):
         return db.execute("SELECT * FROM negociacoes WHERE conversa_id = ? AND produto_id = ? AND status NOT IN ('concluida', 'cancelada') ORDER BY id DESC LIMIT 1", (conversa_id, produto_id)).fetchone()
 
 
-def enfileirar_resposta(conversa_id, mensagem_origem_id, texto, idempotency_key=None):
+def enfileirar_resposta(
+    conversa_id, mensagem_origem_id, texto, idempotency_key=None, *,
+    finalizar_mensagem=False, reconciliar_por_id=False,
+):
     if not texto or not texto.strip():
         raise ValueError("Texto da resposta obrigatório.")
     idempotency_key = idempotency_key or f"msg-{mensagem_origem_id}"
     with conectar() as db:
+        if finalizar_mensagem:
+            db.execute("""
+                UPDATE mensagens SET status = 'processada', processado_em = CURRENT_TIMESTAMP, erro = NULL
+                WHERE id = ? AND conversa_id = ? AND status = 'processando'
+            """, (mensagem_origem_id, conversa_id))
         existente = db.execute("SELECT id FROM outbox_respostas WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
         if existente:
             return existente["id"]
-        cursor = db.execute("INSERT INTO outbox_respostas(conversa_id, mensagem_origem_id, idempotency_key, texto) VALUES (?, ?, ?, ?)", (conversa_id, mensagem_origem_id, idempotency_key, texto.strip()))
+        cursor = db.execute(
+            "INSERT INTO outbox_respostas(conversa_id, mensagem_origem_id, idempotency_key, texto, reconciliar_por_id) VALUES (?, ?, ?, ?, ?)",
+            (conversa_id, mensagem_origem_id, idempotency_key, texto.strip(), reconciliar_por_id),
+        )
         return cursor.lastrowid
 
 
@@ -811,6 +833,12 @@ def confirmar_outbox_enviada(outbox_id, external_id=None):
         )
         if cursor.rowcount != 1:
             return False
+        if external_id:
+            db.execute("""
+                UPDATE mensagens SET resposta_outbox_id = ?
+                WHERE conversa_id = (SELECT conversa_id FROM outbox_respostas WHERE id = ?)
+                    AND role = 'assistant' AND external_id = ? AND resposta_outbox_id IS NULL
+            """, (outbox_id, outbox_id, external_id))
         db.execute(
             "DELETE FROM outbox_respostas WHERE id = ? AND status = 'enviada'",
             (outbox_id,),
@@ -818,7 +846,7 @@ def confirmar_outbox_enviada(outbox_id, external_id=None):
         return True
 
 
-def obter_resposta_assistente_da_outbox(outbox_id):
+def obter_resposta_assistente_da_outbox(outbox_id, *, por_id=False):
     """Retorna uma resposta local criada depois da mensagem que gerou a outbox."""
     with conectar() as db:
         return db.execute(
@@ -830,11 +858,12 @@ def obter_resposta_assistente_da_outbox(outbox_id):
               ON resposta.conversa_id = origem.conversa_id
              AND resposta.id > origem.id
              AND resposta.role = 'assistant'
+             AND (resposta.resposta_outbox_id = ? OR ? = 0)
             WHERE o.id = ?
-            ORDER BY resposta.id
+            ORDER BY resposta.resposta_outbox_id IS NULL, resposta.id
             LIMIT 1
             """,
-            (outbox_id,),
+            (outbox_id, por_id, outbox_id),
         ).fetchone()
 
 

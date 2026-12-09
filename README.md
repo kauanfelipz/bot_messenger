@@ -42,7 +42,9 @@ conversa manualmente.
 O título do anúncio define o escopo da conversa. Um título com modelo, como
 `Processador Ryzen 5 5500` ou `Amplificador DS800x4`, limita o atendimento a
 um produto. Um título agrupado, como `Amplificadores Taramps`, seleciona apenas
-os modelos da marca/categoria e pode listá-los individualmente.
+os modelos da marca/categoria. A lista mostra os itens em estoque com um
+`Nome - R$ 000,00` por linha. Se o cliente pedir um modelo que não consta no
+anúncio, a resposta informa que ele não está disponível.
 
 Perguntas objetivas de preço, estoque, disponibilidade e menor valor são
 resolvidas diretamente pelo SQLite. O preço cadastrado é o valor cheio do
@@ -179,6 +181,37 @@ Para validar a leitura sem risco de envio, use:
 
 Nesse modo a sugestão é gerada e marcada para revisão, mas nunca é digitada
 nem enviada no Messenger.
+
+### Mensagens de voz
+
+Ative `ATENDER_AUDIO_MESSENGER=true` no `.env`. A transcrição usa a chave
+`GEMINI_API_KEY` existente. `GEMINI_AUDIO_MODEL` seleciona um modelo que aceite
+áudio e usa `gemini-2.5-flash` por padrão. Para testar com uma conversa de
+teste específica, execute:
+
+```bash
+.venv/bin/python -m browser.atendimento --somente-leitura --conversa-aberta
+```
+
+Abra a conversa de teste na janela do navegador e receba uma mensagem escrita
+e um clipe de voz. Confira a transcrição no histórico e a resposta em revisão
+na outbox. Para isolar o teste, é possível apontar `BOT_DB_PATH` para uma cópia
+local do banco que contenha o catálogo.
+
+O Playwright pode acionar o controle de reprodução do clipe para carregar o áudio.
+O bot mantém o arquivo em memória e envia os bytes ao Gemini. O banco guarda a
+transcrição e o identificador da mensagem. Se a captura falhar ou a fala não for
+inteligível, a sugestão pede que o cliente reenvie ou escreva a mensagem. Em uma
+falha de conexão com o Gemini, a mensagem fica pendente para outra tentativa.
+
+Execute a suíte, incluindo a captura de um `blob:` em um Chromium Playwright
+instalado localmente, com:
+
+```bash
+TESTAR_PLAYWRIGHT=1 .venv/bin/python -m unittest discover -s tests
+```
+
+### Monitoramento da caixa
 
 Ao iniciar, deixe o perfil persistente conectado ao Messenger. O processo
 entra na caixa do Marketplace sozinho e mantém a página aberta para detectar

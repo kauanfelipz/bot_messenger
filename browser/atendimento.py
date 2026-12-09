@@ -9,19 +9,27 @@ disponível para diagnóstico.
 
 from __future__ import annotations
 
+import json
+import random
 import re
 import select
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Optional
 from urllib.parse import urljoin, urlparse
-import random
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from ai.assistant import IAIndisponivelError, gerar_resposta
-from config import AUTO_ENVIAR_RESPOSTAS
+from ai.transcricao import AudioInvalidoError
+from config import ATENDER_AUDIO_MESSENGER, AUTO_ENVIAR_RESPOSTAS
+from browser.audio import (
+    CapturaAudioError, LEITURA_LINHA, ROTULO_AUDIO, ROTULO_TRILHA_AUDIO, capturar_audio,
+)
 from browser.marketplace import (
     encerrar_sessao_marketplace,
     iniciar_sessao_marketplace,
@@ -37,6 +45,7 @@ from database.database import (
     marcar_outbox_falha,
     marcar_outbox_revisao,
     obter_historico_conversa,
+    obter_mensagem_por_external_id,
     obter_resposta_assistente_da_outbox,
     atualizar_outbox_texto,
     registrar_cliente,
@@ -45,10 +54,18 @@ from database.database import (
     salvar_mensagem,
     atualizar_titulo_anuncio,
 )
-from services.atendimento import receber_e_processar
+from services.atendimento import (
+    AUDIO_INCOMPREENSIVEL,
+    AUDIO_PENDENTE,
+    ORIGEM_AUDIO_MESSENGER,
+    RESPOSTA_AUDIO_INCOMPREENSIVEL,
+    receber_e_processar,
+)
 
 
 SELETOR_MENSAGENS = 'div[data-scope="messages_table"][aria-label^="Às"]'
+FORMATO_ARIA_MENSAGEM = re.compile(r"^Às\s+(.+?),\s*(.+?):\s*(.*)$", re.DOTALL)
+PREVIA_AUDIO = re.compile(r"\b(?:mensagem de (?:voz|áudio)|voice message|audio clip)\b")
 SELETOR_COMPOSER = 'div[role="textbox"][contenteditable="true"]'
 PREFIXO_COMPOSER = "Escrever para "
 INTERVALO_POLL_SEGUNDOS = round(random.uniform(4, 10), 2)
@@ -87,6 +104,7 @@ class MensagemVisivel:
     remetente: str
     role: str
     texto: str
+    audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,11 +132,7 @@ def interpretar_aria_label(aria_label: Optional[str]) -> Optional[MensagemVisive
     if not aria_label:
         return None
 
-    correspondencia = re.match(
-        r"^Às\s+(.+?),\s*(.+?):\s*(.*)$",
-        aria_label.strip(),
-        flags=re.DOTALL,
-    )
+    correspondencia = FORMATO_ARIA_MENSAGEM.match(aria_label.strip())
     if not correspondencia:
         return None
 
@@ -166,7 +180,70 @@ def interpretar_aria_label(aria_label: Optional[str]) -> Optional[MensagemVisive
     )
 
 
+def _ler_linhas_com_audio(pagina):
+    elementos = pagina.locator(SELETOR_MENSAGENS)
+    linhas = elementos.evaluate_all(f"linhas => linhas.map({LEITURA_LINHA})")
+    repeticoes = Counter()
+    for indice, linha in enumerate(linhas):
+        aria = (linha["aria"] or "").strip()
+        campos = FORMATO_ARIA_MENSAGEM.match(aria)
+        if not campos:
+            continue
+        horario, remetente, _ = (parte.strip() for parte in campos.groups())
+        audio = (
+            linha["nativo"]
+            or any(ROTULO_AUDIO.fullmatch(nome) for nome in linha["controles"])
+            or any(ROTULO_TRILHA_AUDIO.search(nome) for nome in linha["trilhas"])
+        )
+        if audio:
+            repeticoes[aria] += 1
+            chave = linha["id"] or (
+                f"audio:{sha256(aria.encode()).hexdigest()}:{repeticoes[aria]}"
+            )
+            role = "assistant" if remetente.casefold() in {"você", "you"} else "user"
+            mensagem = MensagemVisivel(chave, horario, remetente, role, AUDIO_PENDENTE, True)
+        else:
+            mensagem = interpretar_aria_label(aria)
+        if mensagem is not None:
+            yield indice, linha, mensagem
+
+
+def _carregar_audio_mensagem(pagina, chave: str) -> bytes:
+    elementos = pagina.locator(SELETOR_MENSAGENS)
+    try:
+        for indice, metadados, mensagem in _ler_linhas_com_audio(pagina):
+            if mensagem.chave != chave or not mensagem.audio or mensagem.role != "user":
+                continue
+            if metadados["id"]:
+                identificador = json.dumps(chave, ensure_ascii=False)
+                alvo = elementos.and_(pagina.locator(
+                    f'[data-message-id={identificador}], [id={identificador}], '
+                    f'[data-message-id={identificador}] {SELETOR_MENSAGENS}, '
+                    f'[id={identificador}] {SELETOR_MENSAGENS}'
+                ))
+            else:
+                alvo = elementos.nth(indice)
+            linha = alvo.element_handle(timeout=2000)
+            try:
+                atual = linha.evaluate(LEITURA_LINHA)
+                campos = FORMATO_ARIA_MENSAGEM.match(atual["aria"] or "")
+                if not campos or campos[2].strip().casefold() != mensagem.remetente.casefold():
+                    break
+                if atual["id"] != metadados["id"] or (
+                    not atual["id"] and atual["aria"] != metadados["aria"]
+                ):
+                    break
+                return capturar_audio(pagina, linha, atual["controles"])
+            finally:
+                linha.dispose()
+    except (CapturaAudioError, PlaywrightError):
+        raise AudioInvalidoError("Não foi possível obter o áudio do Messenger.") from None
+    raise AudioInvalidoError("O áudio original não está mais visível.")
+
+
 def ler_mensagens_visiveis(pagina) -> list[MensagemVisivel]:
+    if ATENDER_AUDIO_MESSENGER:
+        return [mensagem for _, _, mensagem in _ler_linhas_com_audio(pagina)]
     elementos = pagina.locator(SELETOR_MENSAGENS)
     mensagens: list[MensagemVisivel] = []
 
@@ -184,6 +261,8 @@ def ler_mensagens_recentes_visiveis(
     pagina, limite: int = 6
 ) -> list[MensagemVisivel]:
     """Lê uma janela curta do DOM para contexto, sem percorrer o histórico todo."""
+    if ATENDER_AUDIO_MESSENGER:
+        return ler_mensagens_visiveis(pagina)[-max(1, limite):]
     elementos = pagina.locator(SELETOR_MENSAGENS)
     total = elementos.count()
     mensagens = []
@@ -675,12 +754,9 @@ def processar_mensagens_iniciais(
     somente quando aparece depois da última mensagem do vendedor. Isso evita
     responder novamente todo o histórico antigo da conversa.
     """
-    # Ao abrir uma conversa, o DOM pode conter várias mensagens do cliente
-    # consecutivas. Elas não são várias notificações novas: normalmente são
-    # partes do histórico que ficou sem resposta. Processar todas gera uma
-    # sequência de respostas automáticas e pode parecer um looping. Mantemos
-    # tudo como contexto e processamos somente a mensagem mais recente após a
-    # última resposta do vendedor.
+    # Mantém a escolha da última entrada no fluxo textual. Um lote com áudio
+    # processa as entradas em ordem para registrar as transcrições e atender
+    # também o texto que chegou junto com elas.
     ultimo_assistente = max(
         (indice for indice, item in enumerate(mensagens) if item.role == "assistant"),
         default=-1,
@@ -690,62 +766,95 @@ def processar_mensagens_iniciais(
         for indice, item in enumerate(mensagens)
         if indice > ultimo_assistente and item.role == "user"
     ]
-    indice_a_processar = pendentes[-1] if pendentes else None
+    pendencias_audio = {
+        indice for indice, mensagem in enumerate(mensagens)
+        if mensagem.audio and mensagem.role == "user" and indice not in pendentes
+        and (registro := obter_mensagem_por_external_id(conversa_id, mensagem.chave))
+        and registro["status"] in ("recebida", "falha")
+    }
+    lote_com_audio = bool(pendencias_audio) or any(mensagens[i].audio for i in pendentes)
+    indices = set(pendentes if lote_com_audio else pendentes[-1:]) | pendencias_audio
 
     sem_falha = True
     for indice, mensagem in enumerate(mensagens):
-        if mensagem.role == "assistant":
+        if indice in indices:
+            ok = _atender_entrada_visivel(
+                pagina, conversa_id, mensagem, titulo_anuncio, auto_enviar,
+                usar_historico=usar_historico, reconciliar_por_id=lote_com_audio,
+            )
+            sem_falha = ok and sem_falha
+        elif not mensagem.audio or mensagem.role == "assistant":
             salvar_mensagem(
-                conversa_id,
-                mensagem.role,
-                mensagem.texto,
-                external_id=mensagem.chave,
-                origem="facebook_marketplace",
+                conversa_id, mensagem.role, mensagem.texto,
+                external_id=mensagem.chave, origem="facebook_marketplace",
             )
-            continue
 
-        pendente = indice == indice_a_processar
-        if not pendente:
-            salvar_mensagem(
-                conversa_id,
-                mensagem.role,
-                mensagem.texto,
-                external_id=mensagem.chave,
-                origem="facebook_marketplace",
+    if lote_com_audio:
+        # A transcrição e o envio podem demorar. Leia novamente a conversa
+        # antes de voltar para a caixa e capture entradas que surgiram nesse
+        # intervalo, inclusive as que apareceram antes da nossa resposta.
+        vistas = {mensagem.chave for mensagem in mensagens}
+        while True:
+            atuais = ler_mensagens_visiveis(pagina)
+            ultima_vista = max(
+                (i for i, mensagem in enumerate(atuais) if mensagem.chave in vistas),
+                default=len(atuais),
             )
-            continue
-
-        print(f"\nMensagem pendente encontrada: {mensagem.texto}")
-        try:
-            resultado = receber_e_processar(
-                conversa_id,
-                mensagem.texto,
-                external_id=mensagem.chave,
-                origem="facebook_marketplace",
-                titulo_anuncio=titulo_anuncio,
-                usar_historico=usar_historico,
-                limite_historico=None,
-            )
-            if resultado.resposta and resultado.outbox_id:
-                print(f"Resposta gerada e colocada na outbox #{resultado.outbox_id}.")
-                enviar_com_confirmacao(
-                    pagina,
-                    conversa_id,
-                    resultado.outbox_id,
-                    resultado.resposta,
-                    texto_origem=mensagem.texto,
-                    titulo_anuncio=titulo_anuncio,
-                    auto_enviar=auto_enviar,
+            novas = [item for item in atuais[ultima_vista + 1:] if item.role == "user"]
+            if not novas:
+                break
+            vistas.update(mensagem.chave for mensagem in atuais)
+            for mensagem in novas:
+                ok = _atender_entrada_visivel(
+                    pagina, conversa_id, mensagem, titulo_anuncio, auto_enviar,
+                    usar_historico=usar_historico, reconciliar_por_id=True,
                 )
-            else:
-                print(f"Mensagem não enviada: {resultado.motivo or 'sem resposta gerada'}.")
-        except IAIndisponivelError as erro:
-            sem_falha = False
-            print(f"Gemini indisponível para mensagem inicial: {erro}")
-        except Exception as erro:
-            sem_falha = False
-            print(f"Erro ao processar mensagem inicial: {erro}")
+                sem_falha = ok and sem_falha
+
     return sem_falha
+
+
+def _atender_entrada_visivel(
+    pagina, conversa_id, mensagem, titulo_anuncio, auto_enviar, *,
+    usar_historico=True, reconciliar_por_id=False,
+) -> bool:
+    if mensagem.role != "user":
+        return True
+    parametros = {}
+    origem = "facebook_marketplace"
+    if mensagem.audio:
+        origem = ORIGEM_AUDIO_MESSENGER
+        parametros["carregar_audio"] = lambda: _carregar_audio_mensagem(pagina, mensagem.chave)
+    if reconciliar_por_id:
+        parametros["reconciliar_por_id"] = True
+
+    try:
+        resultado = receber_e_processar(
+            conversa_id, mensagem.texto, external_id=mensagem.chave, origem=origem,
+            titulo_anuncio=titulo_anuncio, usar_historico=usar_historico, **parametros,
+        )
+        if resultado.resposta and resultado.outbox_id:
+            print(f"Resposta gerada e colocada na outbox #{resultado.outbox_id}.")
+            opcoes = {}
+            if mensagem.audio or reconciliar_por_id:
+                opcoes["external_id_origem"] = mensagem.chave
+                opcoes["nova_resposta"] = True
+            if mensagem.audio:
+                opcoes["texto_origem"] = obter_mensagem_por_external_id(
+                    conversa_id, mensagem.chave
+                )["texto"]
+            else:
+                opcoes["texto_origem"] = mensagem.texto
+            enviar_com_confirmacao(
+                pagina, conversa_id, resultado.outbox_id, resultado.resposta,
+                titulo_anuncio=titulo_anuncio, auto_enviar=auto_enviar, **opcoes,
+            )
+        return True
+    except IAIndisponivelError as erro:
+        print("Gemini indisponível para o áudio." if mensagem.audio else f"Gemini indisponível: {erro}")
+    except Exception as erro:
+        print("Falha ao atender a mensagem de áudio." if mensagem.audio else f"Erro ao processar a mensagem: {erro}")
+    return False
 
 
 def normalizar_texto(texto: str) -> str:
@@ -763,17 +872,22 @@ def salvar_mensagem_se_nova(conversa_id: str, role: str, texto: str) -> None:
 
 
 def _localizar_resposta_no_dom(
-    pagina, resposta: str, texto_origem: str | None = None
+    pagina, resposta: str, texto_origem: str | None = None, *,
+    external_id_origem: str | None = None, ignorar_chaves=(),
 ) -> MensagemVisivel | None:
     """Procura a resposta depois da mensagem de origem, reduzindo falso positivo."""
     mensagens = ler_mensagens_visiveis(pagina)
     inicio = 0
-    if texto_origem:
-        origem_normalizada = normalizar_texto(texto_origem)
+    if external_id_origem or texto_origem:
+        origem_normalizada = normalizar_texto(texto_origem or "")
         origem_encontrada = False
         for indice in range(len(mensagens) - 1, -1, -1):
             mensagem = mensagens[indice]
-            if mensagem.role == "user" and normalizar_texto(mensagem.texto) == origem_normalizada:
+            corresponde = (
+                mensagem.chave == external_id_origem if external_id_origem
+                else normalizar_texto(mensagem.texto) == origem_normalizada
+            )
+            if mensagem.role == "user" and corresponde:
                 inicio = indice + 1
                 origem_encontrada = True
                 break
@@ -784,7 +898,10 @@ def _localizar_resposta_no_dom(
 
     alvo = normalizar_texto(resposta)
     for mensagem in reversed(mensagens[inicio:]):
-        if mensagem.role == "assistant" and normalizar_texto(mensagem.texto) == alvo:
+        if (
+            mensagem.role == "assistant" and mensagem.chave not in ignorar_chaves
+            and normalizar_texto(mensagem.texto) == alvo
+        ):
             return mensagem
     return None
 
@@ -819,17 +936,30 @@ def _localizar_resposta_apos_origem(
 
 def _registrar_outbox_ja_enviada(
     pagina, conversa_id: str, outbox_id: int, resposta: str,
-    texto_origem: str | None = None,
+    texto_origem: str | None = None, *, external_id_origem: str | None = None,
 ) -> bool:
     """Reconcilia a outbox quando a resposta aparece após a entrada de origem."""
-    resposta_local = obter_resposta_assistente_da_outbox(outbox_id)
+    resposta_local = obter_resposta_assistente_da_outbox(
+        outbox_id, por_id=bool(external_id_origem),
+    )
     if resposta_local:
         confirmar_outbox_enviada(outbox_id, resposta_local["external_id"])
         print(f"Outbox #{outbox_id}: já havia resposta no histórico local; item removido.")
         return True
 
-    mensagem = _localizar_resposta_no_dom(pagina, resposta, texto_origem)
-    if mensagem is None:
+    ignorar_chaves = set()
+    while True:
+        mensagem = _localizar_resposta_no_dom(
+            pagina, resposta, texto_origem, external_id_origem=external_id_origem,
+            ignorar_chaves=ignorar_chaves,
+        )
+        if mensagem is None or not external_id_origem:
+            break
+        registro = obter_mensagem_por_external_id(conversa_id, mensagem.chave)
+        if not registro or registro["resposta_outbox_id"] in (None, outbox_id):
+            break
+        ignorar_chaves.add(mensagem.chave)
+    if mensagem is None and not external_id_origem:
         mensagem = _localizar_resposta_apos_origem(pagina, texto_origem)
     if mensagem is None:
         return False
@@ -854,6 +984,8 @@ def _refazer_resposta_outbox(
     if not texto_origem:
         print("Não há mensagem original suficiente para refazer a resposta.")
         return None
+    if texto_origem == AUDIO_INCOMPREENSIVEL:
+        return RESPOSTA_AUDIO_INCOMPREENSIVEL
     historico = obter_historico_conversa(conversa_id)
     historico_dict = [dict(item) for item in historico]
     nova_resposta = gerar_resposta(
@@ -874,13 +1006,16 @@ def enviar_com_confirmacao(
     resposta: str,
     *,
     texto_origem: str | None = None,
+    external_id_origem: str | None = None,
     titulo_anuncio: str | None = None,
     auto_enviar=None,
+    nova_resposta=False,
 ) -> bool:
     # Primeiro reconcilia. Isso evita reenviar uma mensagem que chegou ao
     # destinatário, mas cuja confirmação não foi persistida antes do restart.
-    if _registrar_outbox_ja_enviada(
-        pagina, conversa_id, outbox_id, resposta, texto_origem
+    if not (external_id_origem and nova_resposta) and _registrar_outbox_ja_enviada(
+        pagina, conversa_id, outbox_id, resposta, texto_origem,
+        external_id_origem=external_id_origem,
     ):
         return True
 
@@ -945,16 +1080,25 @@ def enviar_com_confirmacao(
     try:
         print("Enviando resposta...")
         pagina.wait_for_timeout(ATRASO_ANTES_DO_ENVIO_MS)
+        chaves_anteriores = (
+            {item.chave for item in ler_mensagens_visiveis(pagina) if item.role == "assistant"}
+            if external_id_origem else ()
+        )
         composer = pagina.locator(SELETOR_COMPOSER).first
         composer.click()
         composer.fill("")
-        composer.press_sequentially(resposta, delay=ATRASO_DIGITACAO_MS)
+        for indice, linha in enumerate(resposta.splitlines()):
+            if indice:
+                composer.press("Shift+Enter")
+            if linha:
+                composer.press_sequentially(linha, delay=ATRASO_DIGITACAO_MS)
         envio_iniciado = True
         composer.press("Enter")
         pagina.wait_for_timeout(1200)
 
         mensagem_confirmada = _localizar_resposta_no_dom(
-            pagina, resposta, texto_origem
+            pagina, resposta, texto_origem, external_id_origem=external_id_origem,
+            ignorar_chaves=chaves_anteriores,
         )
         if mensagem_confirmada is None:
             marcar_outbox_revisao(
@@ -994,11 +1138,17 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
     outbox_id = item["id"]
     status = item["status"]
     texto = item["texto"]
+    external_id_origem = (
+        item["mensagem_origem_external_id"] if item["reconciliar_por_id"] else None
+    )
 
     print(f"\nResposta pendente encontrada (outbox #{outbox_id}, status={status}).")
     if _registrar_outbox_ja_enviada(
-        pagina, conversa_id, outbox_id, texto, item["mensagem_origem_texto"]
+        pagina, conversa_id, outbox_id, texto, item["mensagem_origem_texto"],
+        external_id_origem=external_id_origem,
     ):
+        return
+    if MODO_SOMENTE_LEITURA:
         return
 
     tentativas = int(item["tentativas"] or 0)
@@ -1033,6 +1183,7 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
                 outbox_id,
                 texto,
                 texto_origem=item["mensagem_origem_texto"],
+                external_id_origem=external_id_origem,
                 titulo_anuncio=item["titulo_anuncio"],
                 auto_enviar=False,
             )
@@ -1050,6 +1201,7 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
             outbox_id,
             texto,
             texto_origem=item["mensagem_origem_texto"],
+            external_id_origem=external_id_origem,
             titulo_anuncio=item["titulo_anuncio"],
             auto_enviar=True,
         )
@@ -1061,6 +1213,7 @@ def _retomar_item_outbox(pagina, conversa_id: str, item, *, auto_enviar=None) ->
         outbox_id,
         texto,
         texto_origem=item["mensagem_origem_texto"],
+        external_id_origem=external_id_origem,
         titulo_anuncio=item["titulo_anuncio"],
         auto_enviar=auto_enviar,
     )
@@ -1158,6 +1311,9 @@ def recuperar_outbox_pendente(pagina, *, auto_enviar=None) -> None:
                     item["id"],
                     item["texto"],
                     item["mensagem_origem_texto"],
+                    external_id_origem=(
+                        item["mensagem_origem_external_id"] if item["reconciliar_por_id"] else None
+                    ),
                 ):
                     continue
 
@@ -1214,7 +1370,7 @@ def preparar_conversa_aberta(
 
     mensagens_iniciais = (
         ler_mensagens_recentes_visiveis(pagina)
-        if somente_ultima else ler_mensagens_visiveis(pagina)
+        if somente_ultima and not ATENDER_AUDIO_MESSENGER else ler_mensagens_visiveis(pagina)
     )
     pagina.wait_for_timeout(ATRASO_APOS_LEITURA_MS)
     processamento_ok = processar_mensagens_iniciais(
@@ -1252,6 +1408,29 @@ def processar_conversa_aberta(
     return processamento_ok
 
 
+def _houve_atividade_inbox(anterior, atual) -> bool:
+    if anterior is None or anterior.assinatura != atual.assinatura:
+        return True
+    if not ATENDER_AUDIO_MESSENGER:
+        return False
+    # Mensagens de voz consecutivas podem ter a mesma prévia textual.
+    return (atual.nao_lida and not anterior.nao_lida) or (
+        atual.idade_segundos is not None
+        and anterior.idade_segundos is not None
+        and atual.idade_segundos < anterior.idade_segundos
+    )
+
+
+def _revisitar_previa_audio(conversa, ultima_abertura, agora) -> bool:
+    return (
+        ATENDER_AUDIO_MESSENGER
+        and conversa.idade_segundos is not None
+        and conversa.idade_segundos <= 120
+        and bool(PREVIA_AUDIO.search(conversa.assinatura))
+        and agora - ultima_abertura >= 60
+    )
+
+
 def monitorar_inbox(pagina, *, somente_novas=True) -> None:
     """Varre a caixa e atende conversas sem exigir abertura manual.
 
@@ -1261,8 +1440,9 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
     recuperação do backlog anterior.
     """
     auto_enviar = AUTO_ENVIAR_RESPOSTAS
-    assinaturas_vistas: dict[str, str] = {}
+    conversas_vistas: dict[str, ConversaInbox] = {}
     proxima_tentativa: dict[str, float] = {}
+    ultimas_aberturas: dict[str, float] = {}
     ultimo_status = None
     baseline_pronto = not somente_novas
     primeira_listagem = True
@@ -1324,9 +1504,7 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
 
         ultimo_status = "com conversas"
         if not baseline_pronto:
-            assinaturas_vistas.update(
-                {conversa.chave: conversa.assinatura for conversa in conversas}
-            )
+            conversas_vistas.update({conversa.chave: conversa for conversa in conversas})
             baseline_pronto = True
             fila = [
                 conversa for conversa in conversas
@@ -1337,6 +1515,7 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
                 f"{len(conversas) - len(fila)} fora da janela ignoradas."
             )
         else:
+            agora = time.monotonic()
             fila = [
                 conversa
                 for conversa in conversas
@@ -1344,8 +1523,12 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
                     conversa.dentro_janela_2h
                     if somente_novas else conversa.dentro_janela_12h
                 )
-                and assinaturas_vistas.get(conversa.chave) != conversa.assinatura
-                and time.monotonic() >= proxima_tentativa.get(conversa.chave, 0)
+                and (
+                    conversa.chave in proxima_tentativa
+                    or _houve_atividade_inbox(conversas_vistas.get(conversa.chave), conversa)
+                    or _revisitar_previa_audio(conversa, ultimas_aberturas.get(conversa.chave, 0), agora)
+                )
+                and agora >= proxima_tentativa.get(conversa.chave, 0)
             ]
 
         for conversa in conversas:
@@ -1357,7 +1540,8 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
                 # Memoriza a assinatura para não tentar abrir uma conversa
                 # antiga/sem data a cada ciclo. Se chegar mensagem nova, o
                 # preview e a assinatura mudam; a nova data será reavaliada.
-                assinaturas_vistas[conversa.chave] = conversa.assinatura
+                conversas_vistas[conversa.chave] = conversa
+                proxima_tentativa.pop(conversa.chave, None)
 
         if not fila:
             time.sleep(INTERVALO_POLL_CAIXA_SEGUNDOS)
@@ -1387,7 +1571,7 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
                     usar_historico=True,
                     retomar_outbox=not somente_novas,
                 ):
-                    assinaturas_vistas[conversa.chave] = conversa.assinatura
+                    conversas_vistas[conversa.chave] = conversa
                     proxima_tentativa.pop(conversa.chave, None)
                 else:
                     # Uma falha nessa conversa não deve removê-la da fila
@@ -1403,6 +1587,7 @@ def monitorar_inbox(pagina, *, somente_novas=True) -> None:
                 # novamente mais tarde sem bloquear o restante da inbox.
                 proxima_tentativa[conversa.chave] = time.monotonic() + 60
             finally:
+                ultimas_aberturas[conversa.chave] = time.monotonic()
                 try:
                     voltar_para_inbox(pagina)
                 except Exception as erro:
@@ -1452,8 +1637,10 @@ def monitorar_conversa(pagina) -> None:
             item for i, item in enumerate(mensagens_iniciais)
             if i > ultimo_assistente and item.role == "user"
         ]
-        if pendentes:
-            mensagens_vistas.discard(pendentes[-1].chave)
+        for item in pendentes:
+            registro = obter_mensagem_por_external_id(conversa_id, item.chave)
+            if registro and registro["status"] == "falha":
+                mensagens_vistas.discard(item.chave)
 
     titulo_inicial = pagina.locator(SELETOR_COMPOSER).first.get_attribute("aria-label")
     retomar_outbox_da_conversa(pagina, conversa_id)
@@ -1494,36 +1681,20 @@ def monitorar_conversa(pagina) -> None:
 
             if mensagem.role == "assistant":
                 # Registra também respostas digitadas manualmente no Messenger.
-                salvar_mensagem_se_nova(conversa_id, "assistant", mensagem.texto)
+                if mensagem.audio:
+                    salvar_mensagem(
+                        conversa_id, "assistant", mensagem.texto,
+                        external_id=mensagem.chave, origem="facebook_marketplace",
+                    )
+                else:
+                    salvar_mensagem_se_nova(conversa_id, "assistant", mensagem.texto)
                 mensagens_vistas.add(mensagem.chave)
                 continue
 
-            print(f"\nNova mensagem de {mensagem.remetente}: {mensagem.texto}")
-            try:
-                resultado = receber_e_processar(
-                    conversa_id,
-                    mensagem.texto,
-                    external_id=mensagem.chave,
-                    origem="facebook_marketplace",
-                    titulo_anuncio=titulo_anuncio,
-                )
-                if resultado.resposta is None or resultado.outbox_id is None:
-                    mensagens_vistas.add(mensagem.chave)
-                    continue
-                enviar_com_confirmacao(
-                    pagina,
-                    conversa_id,
-                    resultado.outbox_id,
-                    resultado.resposta,
-                    texto_origem=mensagem.texto,
-                    titulo_anuncio=titulo_anuncio,
-                    auto_enviar=auto_enviar,
-                )
+            if _atender_entrada_visivel(
+                pagina, conversa_id, mensagem, titulo_anuncio, auto_enviar,
+            ):
                 mensagens_vistas.add(mensagem.chave)
-            except IAIndisponivelError as erro:
-                print(f"Gemini indisponível: {erro}")
-            except Exception as erro:
-                print(f"Erro ao processar a mensagem: {erro}")
 
         time.sleep(INTERVALO_POLL_SEGUNDOS)
 
@@ -1540,10 +1711,11 @@ def main() -> None:
         playwright, contexto, pagina = iniciar_sessao_marketplace()
         if MODO_SOMENTE_LEITURA:
             print("Modo somente leitura ativo: nenhuma mensagem será enviada.\n")
-        monitorar_inbox(
-            pagina,
-            somente_novas=not processar_pendentes_iniciais,
-        )
+        if "--conversa-aberta" in sys.argv:
+            print("Abra a conversa que deseja monitorar no navegador.")
+            monitorar_conversa(pagina)
+        else:
+            monitorar_inbox(pagina, somente_novas=not processar_pendentes_iniciais)
 
     except KeyboardInterrupt:
         print("\nMonitoramento encerrado pelo usuário.")
