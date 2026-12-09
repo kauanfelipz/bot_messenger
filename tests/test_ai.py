@@ -83,11 +83,16 @@ class AITestCase(unittest.TestCase):
                 }
             ],
         ):
-            resposta = gerar_resposta("Qual o preço?", [], titulo_anuncio="TS400", cliente=fake)
+            resposta = gerar_resposta(
+                "Gostaria de saber mais",
+                [],
+                titulo_anuncio="Produto",
+                cliente=fake,
+            )
         self.assertEqual(resposta, "Resposta segura")
         conteudo = fake.models.last_call["contents"]
-        self.assertIn("Qual o preço?", conteudo)
-        self.assertIn("TS400", conteudo)
+        self.assertIn("Gostaria de saber mais", conteudo)
+        self.assertIn("Produto", conteudo)
         self.assertNotIn('"preco_minimo"', conteudo)
 
     def test_fallback_consulta_catalogo_para_pergunta_de_preco(self):
@@ -180,7 +185,7 @@ class AITestCase(unittest.TestCase):
         )
         self.assertIn("DS800x4 Taramps", resposta)
         self.assertIn("Ts400x4 Taramps", resposta)
-        self.assertIn("Qual modelo", resposta)
+        self.assertIn("qual escolher", resposta.casefold())
 
     def test_menor_preco_usa_valor_de_negociacao_sem_ir_para_ia(self):
         resposta = _resposta_catalogo_direta(
@@ -243,7 +248,7 @@ class AITestCase(unittest.TestCase):
             "Esse item está disponível?",
             [{"nome": "Amplificador", "preco": 280, "estoque": 1}],
         )
-        self.assertIn("última unidade disponível", resposta)
+        self.assertNotIn("última unidade disponível", resposta)
         self.assertNotIn("1 unidade", resposta)
 
     def test_quantidade_so_aparece_se_for_perguntada(self):
@@ -252,6 +257,20 @@ class AITestCase(unittest.TestCase):
             [{"nome": "Amplificador", "preco": 280, "estoque": 2}],
         )
         self.assertEqual(resposta, "Sim, Amplificador: 2 unidades disponíveis.")
+
+    def test_titulo_som_pioneer_exclui_acessorios_e_outras_marcas(self):
+        produtos = [
+            {"nome": "Pioneer 3UB", "categoria": "Som Automotivo"},
+            {"nome": "Pioneer DEH-3050UB", "categoria": "CD Receiver"},
+            {"nome": "Chicote Pioneer", "categoria": "Acessorios para som"},
+            {"nome": "Voltimetro Simples", "categoria": "Som"},
+            {"nome": "DS800x4 Taramps", "categoria": "Amplificadores de Som"},
+        ]
+        resultado = _produtos_relevantes(produtos, "Oi", "Som Pioneer's")
+        self.assertEqual(
+            [produto["nome"] for produto in resultado],
+            ["Pioneer 3UB", "Pioneer DEH-3050UB"],
+        )
 
     def test_piso_interno_so_e_usado_se_desconto_passar_dele(self):
         resposta = _resposta_catalogo_direta(
