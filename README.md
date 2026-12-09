@@ -83,6 +83,17 @@ por WhatsApp. A garantia de três meses vale para as manutenções.
 O horário de atendimento é de segunda a sexta, das 8h às 18h, e aos sábados,
 das 8h às 12h. A IA deve orientar clientes indecisos com perguntas curtas
 sobre uso e necessidade, sem exigir que saibam o nome do modelo.
+Para combinar dia ou horário de retirada de uma compra, o bot orienta o
+cliente a chamar no WhatsApp da loja configurado em `WHATSAPP`. O horário
+específico só é confirmado por esse canal; perguntas sobre o horário geral de
+funcionamento continuam recebendo a resposta normal.
+
+Quando faltar uma informação confirmada, o bot registra a pergunta uma vez
+por anúncio e mostra a dúvida no terminal. Para responder as dúvidas pendentes,
+execute `.venv/bin/python conhecimento_cli.py`. A resposta informada pelo
+operador fica salva no SQLite e é usada em perguntas iguais do mesmo anúncio.
+Antes de salvar, confirme o conteúdo; o bot não trata respostas do operador
+como fatos de outro produto ou anúncio.
 Serviços ficam em uma tabela própria, sem exigir preço ou estoque como um
 produto. No `catalogo_cli.py`, as opções 9–14 permitem cadastrar, listar,
 pesquisar, editar, arquivar e restaurar serviços.

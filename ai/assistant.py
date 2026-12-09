@@ -10,6 +10,7 @@ import json
 import re
 import unicodedata
 from decimal import Decimal
+import hashlib
 from typing import Any
 
 from google import genai
@@ -25,6 +26,7 @@ from config import (
     validar_configuracao,
 )
 from products.catalog import listar_catalogo, listar_servicos
+from database.database import obter_resposta_duvida, registrar_duvida
 from products.pricing import (
     calcular_parcelamento,
     calcular_preco,
@@ -64,6 +66,27 @@ def _sem_acentos(texto: str) -> str:
     return "".join(caractere for caractere in decomposicao if unicodedata.category(caractere) != "Mn")
 
 
+def _chave_duvida(mensagem: str, titulo_anuncio: str | None) -> str:
+    partes = (
+        " ".join(re.findall(r"[\w]+", _sem_acentos(valor or "").casefold()))
+        for valor in (titulo_anuncio, mensagem)
+    )
+    return hashlib.sha256("|".join(partes).encode("utf-8")).hexdigest()
+
+
+def _pedir_informacao_ao_operador(mensagem: str, titulo_anuncio: str | None) -> str:
+    chave = _chave_duvida(mensagem, titulo_anuncio)
+    resposta = obter_resposta_duvida(chave)
+    if resposta:
+        return resposta
+    if registrar_duvida(chave, mensagem.strip(), titulo_anuncio):
+        print(
+            f"Dúvida nova para o operador ({titulo_anuncio or 'sem anúncio'}): "
+            f"{mensagem.strip()} — responda com: .venv/bin/python conhecimento_cli.py"
+        )
+    return RESPOSTA_SEM_CADASTRO
+
+
 def _eh_proposta_de_troca(mensagem: str) -> bool:
     """Detecta propostas de troca antes de consultar a IA."""
     texto = " ".join(_sem_acentos(mensagem).casefold().split())
@@ -78,6 +101,47 @@ def _eh_proposta_de_troca(mensagem: str) -> bool:
         r"\bproduto usado\b",
     )
     return any(re.search(padrao, texto) for padrao in padroes)
+
+
+def _resposta_agendamento_retirada(
+    mensagem: str, historico: list[dict[str, str]] | None = None
+) -> str | None:
+    """Encaminha a combinação da retirada ao WhatsApp, sem prometer horário."""
+    texto = " ".join(_sem_acentos(mensagem).casefold().split())
+    historico_recente = " ".join(
+        _sem_acentos(str(item.get("text", ""))).casefold()
+        for item in (historico or [])[-6:]
+    )
+    retirada_explicita = re.search(
+        r"\b(?:buscar|retirar|retirada|pegar|passar\s+(?:ai|na\s+loja)|"
+        r"ir\s+(?:ai|buscar|retirar|pegar))\b",
+        texto,
+    )
+    horario = re.search(
+        r"\b(?:quando|horario|hora|dia|amanha|hoje|sabado|segunda|terca|quarta|"
+        r"quinta|sexta|marcar|combinar|agendar|cedo|tarde|noite)\b|\b\d{1,2}h\b",
+        texto,
+    )
+    contexto_retirada = re.search(
+        r"\b(?:buscar|retirar|retirada|pegar|passar\s+ai)\b",
+        historico_recente,
+    )
+    if not retirada_explicita and re.search(
+        r"\b(?:funcionamento|loja\s+abre|loja\s+fecha|horario\s+da\s+loja)\b",
+        texto,
+    ):
+        return None
+    if not (retirada_explicita and horario or horario and contexto_retirada):
+        return None
+    if WHATSAPP_LOJA:
+        return (
+            f"Para combinar o horário de retirada, me chame no WhatsApp da loja "
+            f"{WHATSAPP_LOJA}. Por lá confirmamos o melhor horário para você."
+        )
+    return (
+        "Para combinar o horário de retirada, me chame no WhatsApp da loja. "
+        "Por lá confirmamos o melhor horário para você."
+    )
 
 
 def _resposta_empresa_direta(
@@ -1048,6 +1112,10 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
     if _eh_proposta_de_troca(mensagem):
         return RESPOSTA_SOMENTE_VENDAS
 
+    resposta_retirada = _resposta_agendamento_retirada(mensagem, historico)
+    if resposta_retirada:
+        return resposta_retirada
+
     servicos = obter_servicos()
     resposta_servico = _resposta_servico_direta(
         mensagem,
@@ -1073,7 +1141,7 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
     pedidos = {} if consulta_compatibilidade else _referencias_modelo(mensagem)
     produtos = obter_catalogo()
     if not produtos:
-        return RESPOSTA_MODELO_INDISPONIVEL if pedidos else RESPOSTA_SEM_CADASTRO
+        return RESPOSTA_MODELO_INDISPONIVEL if pedidos else _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
 
     dados_loja = {
         "endereco": ENDERECO_LOJA or "Não cadastrado",
@@ -1106,10 +1174,13 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
         return "\n".join(linhas)
     if resposta_direta:
         return resposta_direta
+    resposta_aprendida = obter_resposta_duvida(_chave_duvida(mensagem, titulo_anuncio))
+    if resposta_aprendida:
+        return resposta_aprendida
     if titulo_anuncio and not produtos_contexto:
         # Sem um registro que corresponda ao anúncio, não peça ao modelo para
         # adivinhar detalhes. A resposta segue o mesmo fluxo de outbox/envio.
-        return RESPOSTA_SEM_CADASTRO
+        return _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
     identificacao_produto = ", ".join(produto["nome"] for produto in produtos_contexto)
     identificacao_produto = identificacao_produto or "não identificado no catálogo"
     entrada = f"""
@@ -1207,7 +1278,11 @@ ou confirmação do cliente.
         resposta_direta = _resposta_catalogo_direta(
             mensagem, produtos_contexto, modelo_informado=bool(pedidos),
         )
-        return resposta_direta or _resposta_fallback(mensagem, produtos, titulo_anuncio)
+        resposta_final = resposta_direta or _resposta_fallback(mensagem, produtos, titulo_anuncio)
+        return (
+            _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
+            if resposta_final == RESPOSTA_SEM_CADASTRO else resposta_final
+        )
     if len(texto) > 2000:
         texto = texto[:1997].rstrip() + "..."
     return texto

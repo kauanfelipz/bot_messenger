@@ -204,6 +204,17 @@ def inicializar_banco() -> None:
             )
         """)
         _adicionar_coluna(db, "outbox_respostas", "reconciliar_por_id INTEGER NOT NULL DEFAULT 0")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS duvidas_operador (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chave TEXT NOT NULL UNIQUE,
+                titulo_anuncio TEXT,
+                pergunta TEXT NOT NULL,
+                resposta TEXT,
+                criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
+                respondido_em DATETIME
+            )
+        """)
 
         # A versão inicial não tinha índice único. Consolida duplicatas antigas
         # antes de criar a restrição, preservando o primeiro cliente e
@@ -242,6 +253,44 @@ def inicializar_banco() -> None:
         # o item enviado da fila. A mensagem correspondente segue no histórico.
         db.execute("DELETE FROM outbox_respostas WHERE status = 'enviada'")
         db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
+
+
+def registrar_duvida(chave, pergunta, titulo_anuncio=None):
+    """Registra uma dúvida uma vez por anúncio e pergunta normalizada."""
+    with conectar() as db:
+        cursor = db.execute(
+            "INSERT OR IGNORE INTO duvidas_operador(chave, titulo_anuncio, pergunta) VALUES (?, ?, ?)",
+            (chave, titulo_anuncio, pergunta),
+        )
+        return cursor.rowcount == 1
+
+
+def obter_resposta_duvida(chave):
+    with conectar() as db:
+        linha = db.execute(
+            "SELECT resposta FROM duvidas_operador WHERE chave = ?", (chave,)
+        ).fetchone()
+        return linha["resposta"] if linha else None
+
+
+def listar_duvidas_pendentes():
+    with conectar() as db:
+        return db.execute(
+            "SELECT id, titulo_anuncio, pergunta FROM duvidas_operador "
+            "WHERE resposta IS NULL ORDER BY id"
+        ).fetchall()
+
+
+def responder_duvida(duvida_id, resposta):
+    if not resposta or not resposta.strip():
+        raise ValueError("Informe uma resposta confirmada.")
+    with conectar() as db:
+        cursor = db.execute(
+            "UPDATE duvidas_operador SET resposta = ?, respondido_em = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND resposta IS NULL",
+            (resposta.strip(), duvida_id),
+        )
+        return cursor.rowcount == 1
 
 
 def _validar_produto(nome, descricao, condicao, preco, estoque, preco_minimo):

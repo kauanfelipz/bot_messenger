@@ -7,6 +7,7 @@ from ai.assistant import (
     _resposta_catalogo_direta,
     _resposta_fora_do_escopo,
     _eh_proposta_de_troca,
+    _resposta_agendamento_retirada,
     gerar_resposta,
 )
 
@@ -63,6 +64,40 @@ class FakeClientRecusando:
 
 
 class AITestCase(unittest.TestCase):
+    def setUp(self):
+        self.resposta_salva = patch("ai.assistant.obter_resposta_duvida", return_value=None)
+        self.registro_duvida = patch("ai.assistant.registrar_duvida", return_value=False)
+        self.resposta_salva.start()
+        self.registro_duvida.start()
+        self.addCleanup(self.resposta_salva.stop)
+        self.addCleanup(self.registro_duvida.stop)
+
+    def test_combinacao_de_retirada_vai_para_whatsapp(self):
+        with patch("ai.assistant.WHATSAPP_LOJA", "(31) 99999-0000"):
+            resposta = gerar_resposta(
+                "Posso buscar amanhã às 15h?",
+                titulo_anuncio="Pioneer 3UB",
+            )
+        self.assertIn("WhatsApp da loja (31) 99999-0000", resposta)
+        self.assertIn("confirmamos o melhor horário", resposta)
+        self.assertNotIn("15h confirmado", resposta)
+
+    def test_horario_de_funcionamento_nao_vira_agendamento(self):
+        self.assertIsNone(_resposta_agendamento_retirada("Qual o horário da loja?"))
+
+    def test_quando_posso_buscar_redireciona_para_whatsapp(self):
+        self.assertIn(
+            "WhatsApp da loja",
+            _resposta_agendamento_retirada("Quando posso buscar o aparelho?"),
+        )
+
+    def test_combinacao_de_retirada_considera_historico(self):
+        historico = [{"role": "user", "text": "Quero retirar na loja"}]
+        with patch("ai.assistant.WHATSAPP_LOJA", ""):
+            resposta = gerar_resposta("Pode ser amanhã?", historico)
+        self.assertIn("WhatsApp da loja", resposta)
+        self.assertNotIn("()", resposta)
+
     def test_gerador_pode_ser_testado_sem_chave_real(self):
         fake = FakeClient()
         with patch(
