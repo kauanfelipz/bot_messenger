@@ -57,8 +57,13 @@ def _adicionar_coluna(db: sqlite3.Connection, tabela: str, definicao: str) -> No
 def inicializar_banco() -> None:
     """Cria o schema e aplica migrações compatíveis com o banco legado."""
     with conectar() as db:
-        db.execute("PRAGMA journal_mode = WAL")
-        db.execute("PRAGMA synchronous = NORMAL")
+        if "loja_sku" in _colunas(db, "produtos"):
+            # A venda de balcão confirma estoque e venda em dois arquivos no mesmo commit.
+            db.execute("PRAGMA journal_mode = DELETE")
+            db.execute("PRAGMA synchronous = FULL")
+        else:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
         db.execute("""
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
@@ -341,19 +346,22 @@ def listar_arquivados():
         return db.execute("SELECT * FROM produtos WHERE ativo = 0 ORDER BY nome").fetchall()
 
 
-def atualizar_produto(produto_id, **campos):
+def atualizar_produto(produto_id, *, estoque_esperado=None, **campos):
     permitidos = {"nome", "categoria", "descricao", "condicao", "preco", "preco_minimo", "estoque", "garantia", "pagamento", "entrega"}
     campos = {chave: valor for chave, valor in campos.items() if chave in permitidos}
     if not campos:
         raise ValueError("Nenhum campo válido informado.")
-    produto = obter_produto(produto_id)
-    if produto is None:
-        return False
-    dados = dict(produto)
-    dados.update(campos)
-    _validar_produto(dados["nome"], dados["descricao"], dados["condicao"], dados["preco"], dados["estoque"], dados["preco_minimo"])
     colunas = ", ".join(f"{campo} = ?" for campo in campos)
     with conectar() as db:
+        db.execute("BEGIN IMMEDIATE")
+        produto = db.execute("SELECT * FROM produtos WHERE id = ? AND ativo = 1", (produto_id,)).fetchone()
+        if produto is None:
+            return False
+        if "estoque" in campos and estoque_esperado is not None and produto["estoque"] != estoque_esperado:
+            raise ValueError("O estoque mudou durante a edição. Reabra o produto para conferir o saldo.")
+        dados = dict(produto)
+        dados.update(campos)
+        _validar_produto(dados["nome"], dados["descricao"], dados["condicao"], dados["preco"], dados["estoque"], dados["preco_minimo"])
         cursor = db.execute(f"UPDATE produtos SET {colunas} WHERE id = ? AND ativo = 1", (*campos.values(), produto_id))
         return cursor.rowcount > 0
 

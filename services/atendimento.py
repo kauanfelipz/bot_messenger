@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ai.assistant import IAIndisponivelError, gerar_resposta
+from ai.assistant import IAIndisponivelError, _ack_final_apos_despedida, gerar_resposta
 from ai.transcricao import AudioInvalidoError, transcrever_audio
 from database.database import (
     atualizar_texto_mensagem_em_processamento,
     conversa_pode_automatizar,
     enfileirar_resposta,
     marcar_mensagem_falha,
+    marcar_mensagem_processada,
     obter_historico_conversa,
     obter_mensagem,
     registrar_mensagem_recebida,
@@ -104,6 +105,15 @@ def processar_mensagem(
                 )
                 if usar_historico else []
             )
+            if _ack_final_apos_despedida(texto, historico):
+                marcar_mensagem_processada(mensagem_id)
+                print("Reação/agradecimento após despedida ignorado; aguardando nova mensagem.")
+                return ResultadoProcessamento(
+                    mensagem_id=mensagem_id,
+                    criada=False,
+                    processada=True,
+                    motivo="acknowledgement_after_farewell",
+                )
             contexto = {"titulo_anuncio": titulo_anuncio} if titulo_anuncio else {}
             resposta = gerador(texto, historico, **contexto)
         outbox_id = enfileirar_resposta(

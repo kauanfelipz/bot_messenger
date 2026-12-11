@@ -71,47 +71,61 @@ def _mostrar_pesquisa(dados):
         print(f"  • {fonte.get('titulo') or 'Fonte'}: {fonte.get('url')}")
     if not dados.get("fontes"):
         print("  Nenhum link verificável foi retornado.")
+    for url in dados.get("links_indisponiveis", []):
+        print(f"  O Gemini não conseguiu ler: {url}")
+
+
+def _pesquisar_com_referencias(termo, pergunta_confirmacao):
+    if len(termo.strip()) < 2:
+        print("Informe a marca e/ou o modelo do produto.")
+        return None
+    print("\nPesquisando na internet com buscadores públicos gratuitos + Gemini...")
+    links = None
+    while True:
+        try:
+            dados = pesquisar_produto_online(termo, links=links)
+        except (PesquisaProdutoError, ValueError) as erro:
+            print(f"Não foi possível pesquisar o produto: {erro}")
+        else:
+            _mostrar_pesquisa(dados)
+            if dados["correspondencia"] == "confirmada" and dados["fontes"]:
+                opcao = input(f"\n{pergunta_confirmacao} [S/n/L para usar links]: ").strip().lower()
+                if opcao in ("", "s", "sim"):
+                    return dados
+                if opcao != "l":
+                    return None
+            else:
+                print("\nA pesquisa não confirmou o modelo com fontes suficientes.")
+
+        entrada = input(
+            "\nCole links públicos do produto ou do manual, separados por espaço "
+            "(ENTER cancela): "
+        ).strip()
+        if not entrada:
+            return None
+        links = entrada.split()
+        print("\nConsultando os links com o Gemini...")
+
+
+def _descricao_pesquisada(dados):
+    descricao = dados["descricao"]
+    if dados["especificacoes"]:
+        itens = "\n".join(f"- {item}" for item in dados["especificacoes"])
+        descricao += f"\n\nEspecificações\n{itens}"
+    return descricao
 
 
 def cadastrar_pesquisando():
-    print("\n--- CADASTRO INTELIGENTE DE PRODUTO ---")
+    print("\n--- CADASTRO DE PRODUTO COM PESQUISA ---")
     termo = input("Marca e modelo (ex.: Pioneer DEH-3UB): ").strip()
-    if not termo:
-        print("Informe o modelo do produto.")
-        return
-
-    print("\nPesquisando na internet com buscadores públicos gratuitos + Gemini...")
-    try:
-        dados = pesquisar_produto_online(termo)
-    except (PesquisaProdutoError, ValueError) as erro:
-        print(f"Não foi possível pesquisar o produto: {erro}")
-        return
-
-    _mostrar_pesquisa(dados)
-
-    if dados["correspondencia"] == "nao_encontrada":
-        print("\nNão foi possível identificar o modelo com segurança. Produto não cadastrado.")
-        return
-
-    if dados["correspondencia"] == "ambigua":
-        print("\nO termo retornou modelos possivelmente diferentes. Refine a busca e tente novamente.")
-        return
-
-    if not dados.get("fontes"):
-        print("\nSem fontes verificáveis. Cadastro automático bloqueado.")
-        return
-
-    confirmar = input("\nOs dados correspondem ao produto que você tem? [S/n]: ").strip().lower()
-    if confirmar not in ("", "s", "sim"):
+    dados = _pesquisar_com_referencias(termo, "Os dados correspondem ao produto que você tem?")
+    if dados is None:
         print("Cadastro cancelado.")
         return
 
     nome = input(f"Nome [{dados['nome']}], ENTER mantém: ").strip() or dados["nome"]
     categoria = input(f"Categoria [{dados['categoria']}], ENTER mantém: ").strip() or dados["categoria"]
-    descricao_padrao = dados["descricao"]
-    if dados.get("especificacoes"):
-        descricao_padrao += "\n\nEspecificações: " + "; ".join(dados["especificacoes"])
-    descricao = input("Descrição [ENTER mantém a descrição pesquisada]: ").strip() or descricao_padrao
+    descricao = input("Descrição [ENTER mantém a descrição pesquisada]: ").strip() or _descricao_pesquisada(dados)
 
     condicao_opcao = input("Condição (1-Novo / 2-Usado): ").strip()
     if condicao_opcao not in ("1", "2"):
@@ -175,48 +189,17 @@ def atualizar_descricao_pesquisando():
         print("Produto não encontrado.")
         return
 
-    termo_padrao = produto.get("nome", "")
+    termo_padrao = produto["nome"]
     termo = input(f"Marca/modelo para pesquisar [{termo_padrao}]: ").strip() or termo_padrao
-    print("\nPesquisando em buscadores públicos gratuitos...")
-
-    try:
-        dados = pesquisar_produto_online(termo)
-    except (PesquisaProdutoError, ValueError) as erro:
-        print(f"Não foi possível pesquisar o produto: {erro}")
-        return
-
-    _mostrar_pesquisa(dados)
-    if dados["correspondencia"] != "confirmada":
-        print("\nNão houve correspondência suficientemente segura. Produto mantido sem alterações.")
-        return
-    if not dados.get("fontes"):
-        print("\nNão há fontes verificáveis. Produto mantido sem alterações.")
-        return
-
-    confirmar = input("\nA pesquisa corresponde a este produto? Atualizar somente a descrição? [S/n]: ").strip().lower()
-    if confirmar not in ("", "s", "sim"):
+    dados = _pesquisar_com_referencias(
+        termo, "A pesquisa corresponde a este produto? Atualizar a descrição?"
+    )
+    if dados is None:
         print("Atualização cancelada.")
         return
 
-    descricao_sugerida = dados["descricao"]
-    if dados.get("especificacoes"):
-        descricao_sugerida += "\n\nEspecificações: " + "; ".join(dados["especificacoes"])
-    descricao = input("Descrição [ENTER usa a sugestão]: ").strip() or descricao_sugerida
-
-    # Preserva explicitamente os dados comerciais e a identificação existentes.
-    sucesso = editar_produto(
-        produto_id,
-        nome=produto["nome"],
-        categoria=produto.get("categoria"),
-        descricao=descricao,
-        condicao=produto["condicao"],
-        preco=produto["preco"],
-        preco_minimo=produto.get("preco_minimo"),
-        estoque=produto["estoque"],
-        garantia=produto.get("garantia"),
-        pagamento=produto.get("pagamento"),
-        entrega=produto.get("entrega"),
-    )
+    descricao = input("Descrição [ENTER usa a sugestão]: ").strip() or _descricao_pesquisada(dados)
+    sucesso = editar_produto(produto_id, descricao=descricao)
 
     if not sucesso:
         print("Não foi possível atualizar a descrição.")
@@ -449,19 +432,17 @@ def editar():
     pagamento = pedir_texto("Pagamento", p["pagamento"])
     entrega = pedir_texto("Entrega", p["entrega"])
 
-    sucesso = editar_produto(
-        produto_id,
-        nome=nome,
-        categoria=categoria,
-        descricao=descricao,
-        condicao=condicao,
-        preco=preco,
-        preco_minimo=preco_minimo,
-        estoque=estoque,
-        garantia=garantia,
-        pagamento=pagamento,
-        entrega=entrega,
-    )
+    valores = {
+        "nome": nome, "categoria": categoria, "descricao": descricao, "condicao": condicao,
+        "preco": preco, "preco_minimo": preco_minimo, "estoque": estoque,
+        "garantia": garantia, "pagamento": pagamento, "entrega": entrega,
+    }
+    alteracoes = {campo: valor for campo, valor in valores.items() if valor != p[campo]}
+    if not alteracoes:
+        print("Nenhuma alteração para salvar.")
+        return
+
+    sucesso = editar_produto(produto_id, estoque_esperado=p["estoque"], **alteracoes)
     print("Produto atualizado!" if sucesso else "Não foi possível atualizar.")
 
 

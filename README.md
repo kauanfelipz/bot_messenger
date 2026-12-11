@@ -82,7 +82,14 @@ Orçamentos de manutenção são feitos após avaliar o aparelho na empresa, nã
 por WhatsApp. A garantia de três meses vale para as manutenções.
 O horário de atendimento é de segunda a sexta, das 8h às 18h, e aos sábados,
 das 8h às 12h. A IA deve orientar clientes indecisos com perguntas curtas
-sobre uso e necessidade, sem exigir que saibam o nome do modelo.
+sobre uso e necessidade, sem exigir que saibam o nome do modelo. Fora do
+expediente, pedidos de retirada são encaminhados ao WhatsApp para combinar o
+horário.
+O bot envia à IA todo o histórico local da conversa. Na primeira abertura,
+importa as mensagens que o Messenger já deixou carregadas, sem fazer scroll,
+e responde apenas a última mensagem ainda sem resposta. Depois de uma
+despedida, reações e confirmações curtas são marcadas como tratadas sem gerar
+nova resposta; uma pergunta ou mudança de plano retoma o atendimento.
 Para combinar dia ou horário de retirada de uma compra, o bot orienta o
 cliente a chamar no WhatsApp da loja configurado em `WHATSAPP`. O horário
 específico só é confirmado por esse canal; perguntas sobre o horário geral de
@@ -160,10 +167,6 @@ Os testes não fazem chamadas à Gemini nem abrem o navegador:
 Eles cobrem schema, migração, negociação, histórico, idempotência, outbox,
 modo humano, cálculo comercial e injeção de um cliente Gemini falso.
 
-A pesquisa de produtos usa o pacote opcional `ddgs` quando ele estiver
-instalado e usa o Bing RSS como fallback público. O fluxo continua exigindo
-confirmação humana antes de cadastrar e salva as fontes no SQLite.
-
 ## Uso manual
 
 Gerenciador de catálogo:
@@ -171,6 +174,14 @@ Gerenciador de catálogo:
 ```bash
 .venv/bin/python catalogo_cli.py
 ```
+
+Use a opção **1** para cadastrar um produto com pesquisa ou a **8** para atualizar
+a descrição de um produto do catálogo. Informe a marca e o código completo do
+modelo para ajudar a distinguir versões. Se a busca falhar ou trouxer outra
+variante, cole até cinco links públicos separados por espaço. Você também pode
+digitar **L** na confirmação para refazer a pesquisa com suas referências.
+Páginas de fabricantes e manuais em PDF podem servir de fonte. Revise a descrição
+e as fontes antes de confirmar. Os links usados ficam registrados no SQLite.
 
 Menu de testes interativos:
 

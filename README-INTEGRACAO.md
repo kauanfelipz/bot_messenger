@@ -86,6 +86,9 @@ A associação por `identificador_externo` depende do texto completo salvo no ca
 
 `products/research.py` tenta usar `ddgs` quando disponível e cai para o Bing
 RSS público quando o pacote não está instalado ou o provedor limita a busca.
-Os resultados são tratados como dados externos não confiáveis, organizados pelo
-Gemini e apresentados ao operador com as fontes. O cadastro automático só
-prossegue após confirmação humana.
+A busca combina uma consulta pelo nome completo e outra que destaca o código
+do modelo. O Gemini usa URL Context para ler as páginas e pode aproveitar os
+trechos da busca que identificam o modelo exato. Em modo de referências, a
+descrição depende da leitura dos links públicos indicados pelo operador.
+O conteúdo externo é tratado como dado e a descrição é exibida com as fontes
+para confirmação antes de salvar. As páginas lidas consomem tokens de entrada.

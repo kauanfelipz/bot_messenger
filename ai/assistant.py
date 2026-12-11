@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from datetime import datetime, time as horario
 from decimal import Decimal
 import hashlib
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import errors, types
@@ -66,6 +68,148 @@ def _sem_acentos(texto: str) -> str:
     return "".join(caractere for caractere in decomposicao if unicodedata.category(caractere) != "Mn")
 
 
+FUSO_HORARIO_LOJA = ZoneInfo("America/Sao_Paulo")
+
+
+def _agora_local(agora: datetime | None = None) -> datetime:
+    if agora is None:
+        return datetime.now(FUSO_HORARIO_LOJA)
+    if agora.tzinfo is None:
+        return agora.replace(tzinfo=FUSO_HORARIO_LOJA)
+    return agora.astimezone(FUSO_HORARIO_LOJA)
+
+
+def _loja_aberta(agora: datetime | None = None) -> bool:
+    agora = _agora_local(agora)
+    hora_atual = agora.timetz().replace(tzinfo=None)
+    if agora.weekday() < 5:
+        return horario(8) <= hora_atual < horario(18)
+    if agora.weekday() == 5:
+        return horario(8) <= hora_atual < horario(12)
+    return False
+
+
+def _resposta_whatsapp_retirada(agora: datetime | None = None) -> str:
+    prefixo = (
+        "A loja está fora do horário de atendimento agora. "
+        if not _loja_aberta(agora) else ""
+    )
+    contato = f"WhatsApp da loja {WHATSAPP_LOJA}" if WHATSAPP_LOJA else "WhatsApp da loja"
+    return (
+        f"{prefixo}Para combinar o horário de retirada, me chame no {contato}. "
+        "Por lá confirmamos o melhor horário para você."
+    )
+
+
+def _resposta_oferece_retirada(texto: str) -> re.Match | None:
+    return re.search(
+        r"\b(?:quer|quiser|prefere|deseja|gostaria|pode|poderia|posso|"
+        r"consegue|pretende|vai|que\s+tal|tem\s+interesse\s+em)\b"
+        r".{0,80}\b(?:retirar|retirada|buscar|pegar)\b",
+        texto,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
+def _corrigir_oferta_retirada_fechada(texto: str, agora: datetime) -> str:
+    if _loja_aberta(agora):
+        return texto
+    convite = _resposta_oferece_retirada(texto)
+    if not convite:
+        return texto
+    prefixo = texto[:convite.start()].rstrip(" \t,;:-")
+    if prefixo:
+        prefixo = re.sub(
+            r"\b(?:e|mas|ou|você|voce|também|então)\s*$",
+            "",
+            prefixo,
+            flags=re.IGNORECASE,
+        ).rstrip(" \t,;:-")
+    if prefixo:
+        prefixo = prefixo.rstrip(".!? ") + ". "
+    return f"{prefixo}{_resposta_whatsapp_retirada(agora)}"
+
+
+def _normalizar_resposta(texto: str) -> str:
+    return " ".join(_sem_acentos(str(texto)).casefold().split()).strip(" .!?;:,\n")
+
+
+def _resposta_repetida(texto: str, historico: list[dict[str, str]] | None) -> bool:
+    candidata = _normalizar_resposta(texto)
+    if not candidata:
+        return False
+    anteriores = [
+        _normalizar_resposta(item.get("text", ""))
+        for item in reversed(historico or [])
+        if item.get("role") == "assistant"
+    ][:4]
+    return candidata in anteriores
+
+
+def _resposta_sem_repetir(texto: str, historico: list[dict[str, str]] | None) -> str:
+    if not _resposta_repetida(texto, historico):
+        return texto
+    alternativas = (
+        (
+            "Essa informação já está na mensagem acima. O que você gostaria "
+            "que eu esclarecesse sobre ela?"
+        ),
+        "Como expliquei acima, essa informação já foi enviada. Posso ajudar com outro ponto?",
+        "Entendi. Há algum detalhe específico que você ainda queira confirmar?",
+    )
+    return next(
+        (resposta for resposta in alternativas if not _resposta_repetida(resposta, historico)),
+        "Certo, fico à disposição.",
+    )
+
+
+def _ack_final_apos_despedida(
+    mensagem: str, historico: list[dict[str, str]] | None,
+) -> bool:
+    """Ignora reações/agradecimentos quando a última resposta já encerrou a conversa."""
+    if not mensagem or not historico:
+        return False
+    ultima_resposta = next(
+        (
+            str(item.get("text", "")).strip()
+            for item in reversed(historico)
+            if item.get("role") == "assistant" and item.get("text")
+        ),
+        "",
+    )
+    if not ultima_resposta or "?" in ultima_resposta:
+        return False
+
+    despedida = " ".join(_sem_acentos(ultima_resposta).casefold().split())
+    frases_de_encerramento = (
+        r"\bate\s+(?:ja|breve|logo|mais)\b",
+        r"\b(?:aguardo|aguardamos|aguardando|esperamos)\b",
+        r"\bte\s+espero\b",
+        r"\bnos\s+vemos\b",
+        r"\bboa\s+viagem\b",
+        r"\b(?:fico|estou|estamos)\s+a\s+disposicao\b",
+    )
+    if not any(re.search(padrao, despedida) for padrao in frases_de_encerramento):
+        return False
+
+    texto = _sem_acentos(mensagem).casefold()
+    texto = "".join(
+        caractere if unicodedata.category(caractere)[0] in {"L", "N"} else " "
+        for caractere in texto
+    )
+    palavras = texto.split()
+    if not palavras:
+        return True  # Reação somente com emoji/símbolo.
+    confirmacoes = {
+        "ok", "okay", "blz", "beleza", "certo", "combinado", "valeu",
+        "obrigado", "obrigada", "show", "perfeito", "fechou", "entendi",
+        "joia", "legal", "tranquilo", "sim", "isso", "gostei", "tudo",
+        "bem", "ta", "bom", "otimo", "obrigadissimo", "obrigadissima",
+        "curtida", "curti", "joinha", "reacao", "reaction", "like",
+    }
+    return len(palavras) <= 5 and all(palavra in confirmacoes for palavra in palavras)
+
+
 def _chave_duvida(mensagem: str, titulo_anuncio: str | None) -> str:
     partes = (
         " ".join(re.findall(r"[\w]+", _sem_acentos(valor or "").casefold()))
@@ -104,7 +248,10 @@ def _eh_proposta_de_troca(mensagem: str) -> bool:
 
 
 def _resposta_agendamento_retirada(
-    mensagem: str, historico: list[dict[str, str]] | None = None
+    mensagem: str,
+    historico: list[dict[str, str]] | None = None,
+    *,
+    agora: datetime | None = None,
 ) -> str | None:
     """Encaminha a combinação da retirada ao WhatsApp, sem prometer horário."""
     texto = " ".join(_sem_acentos(mensagem).casefold().split())
@@ -131,17 +278,11 @@ def _resposta_agendamento_retirada(
         texto,
     ):
         return None
+    if not _loja_aberta(agora) and (retirada_explicita or contexto_retirada):
+        return _resposta_whatsapp_retirada(agora)
     if not (retirada_explicita and horario or horario and contexto_retirada):
         return None
-    if WHATSAPP_LOJA:
-        return (
-            f"Para combinar o horário de retirada, me chame no WhatsApp da loja "
-            f"{WHATSAPP_LOJA}. Por lá confirmamos o melhor horário para você."
-        )
-    return (
-        "Para combinar o horário de retirada, me chame no WhatsApp da loja. "
-        "Por lá confirmamos o melhor horário para você."
-    )
+    return _resposta_whatsapp_retirada(agora)
 
 
 def _resposta_empresa_direta(
@@ -695,6 +836,7 @@ REGRAS DE SEGURANÇA:
 - Só avise que é a última unidade quando o cliente pedir o preço de um único produto ou demonstrar intenção clara de fechar a compra. Não repita esse aviso em listas, saudações ou perguntas genéricas de disponibilidade.
 - A loja trabalha somente com vendas; não aceite trocas, permutas ou produtos como entrada.
 - Responda perguntas sobre serviços, marcas atendidas, baterias, orçamento e garantia de manutenção somente com os dados da empresa fornecidos no contexto.
+- Use o horário local informado no contexto para orientar retirada. Fora do expediente, não pergunte se o cliente quer buscar/retirar na loja nem sugira retirada naquele horário; encaminhe a combinação pelo WhatsApp.
 - Orçamentos de manutenção só são informados após avaliação do aparelho na empresa; não passe orçamento por WhatsApp.
 - A garantia de 3 meses é somente para manutenções. Não a aplique a produtos vendidos.
 - Não invente parcelamentos, juros ou condições comerciais que não estejam no contexto.
@@ -717,8 +859,9 @@ ESTILO:
 - Nunca apresente o catálogo inteiro nem ofereça produtos fora do escopo.
 - Considere o histórico completo para não repetir preços, disponibilidade ou detalhes que já foram informados.
 - Se o cliente responder a uma pergunta de escolha ou confirmar uma opção, avance a conversa sem relistar o catálogo.
-- Ao listar opções, coloque um produto disponível por linha no formato "Nome - R$ 000,00", sem cabeçalho, sem repetir disponibilidade e sem pergunta de encerramento.
+- Ao listar opções, coloque um produto disponível por linha no formato "Nome - R$ 000,00", sem cabeçalho nem disponibilidade repetida. Se o cliente estiver indeciso, faça uma pergunta breve para descobrir o uso ou a prioridade.
 - Responda perguntas sobre preço, pagamento, estoque ou compatibilidade com os detalhes solicitados. Ajude a escolher quando o cliente pedir orientação.
+- Se a mesma informação já tiver sido respondida nas mensagens anteriores, não a envie novamente com outras palavras; avance a conversa ou pergunte o que falta esclarecer.
 
 Responda apenas com a mensagem que deve ser enviada ao cliente.
 """.strip()
@@ -1106,15 +1249,22 @@ def _resposta_catalogo_direta(
 def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=None) -> str:
     if not mensagem or not mensagem.strip():
         raise ValueError("Mensagem vazia.")
+    agora = _agora_local()
+
+    def finalizar(resposta: str) -> str:
+        resposta_segura = _corrigir_oferta_retirada_fechada(resposta, agora)
+        return _resposta_sem_repetir(resposta_segura, historico)
 
     # Política comercial determinística: uma proposta de troca nunca deve
     # depender da interpretação do Gemini nem ser negociada por ele.
     if _eh_proposta_de_troca(mensagem):
-        return RESPOSTA_SOMENTE_VENDAS
+        return finalizar(RESPOSTA_SOMENTE_VENDAS)
 
-    resposta_retirada = _resposta_agendamento_retirada(mensagem, historico)
+    resposta_retirada = _resposta_agendamento_retirada(
+        mensagem, historico, agora=agora,
+    )
     if resposta_retirada:
-        return resposta_retirada
+        return finalizar(resposta_retirada)
 
     servicos = obter_servicos()
     resposta_servico = _resposta_servico_direta(
@@ -1124,7 +1274,7 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
         titulo_anuncio=titulo_anuncio,
     )
     if resposta_servico:
-        return resposta_servico
+        return finalizar(resposta_servico)
 
     resposta_empresa = _resposta_empresa_direta(
         mensagem,
@@ -1132,7 +1282,7 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
         titulo_anuncio=titulo_anuncio,
     )
     if resposta_empresa:
-        return resposta_empresa
+        return finalizar(resposta_empresa)
 
     texto_normalizado = _sem_acentos(mensagem).casefold()
     consulta_compatibilidade = re.search(
@@ -1141,7 +1291,8 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
     pedidos = {} if consulta_compatibilidade else _referencias_modelo(mensagem)
     produtos = obter_catalogo()
     if not produtos:
-        return RESPOSTA_MODELO_INDISPONIVEL if pedidos else _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
+        resposta = RESPOSTA_MODELO_INDISPONIVEL if pedidos else _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
+        return finalizar(resposta)
 
     dados_loja = {
         "endereco": ENDERECO_LOJA or "Não cadastrado",
@@ -1157,30 +1308,30 @@ def gerar_resposta(mensagem, historico=None, *, titulo_anuncio=None, cliente=Non
         )
     if ausentes and not produtos_contexto:
         if len(ausentes) == 1:
-            return RESPOSTA_MODELO_INDISPONIVEL
-        return "\n".join(f"{modelo} - indisponível" for modelo in ausentes)
+            return finalizar(RESPOSTA_MODELO_INDISPONIVEL)
+        return finalizar("\n".join(f"{modelo} - indisponível" for modelo in ausentes))
 
     resposta_escolha = _resposta_escolha_dos_dois(
         mensagem, historico, produtos_contexto
     )
     if resposta_escolha:
-        return resposta_escolha
+        return finalizar(resposta_escolha)
     resposta_direta = _resposta_catalogo_direta(
         mensagem, produtos_contexto, modelo_informado=bool(pedidos),
     )
     if ausentes:
         linhas = [resposta_direta or _listar_produtos_disponiveis(produtos_contexto)]
         linhas.extend(f"{modelo} - indisponível" for modelo in ausentes)
-        return "\n".join(linhas)
+        return finalizar("\n".join(linhas))
     if resposta_direta:
-        return resposta_direta
+        return finalizar(resposta_direta)
     resposta_aprendida = obter_resposta_duvida(_chave_duvida(mensagem, titulo_anuncio))
     if resposta_aprendida:
-        return resposta_aprendida
+        return finalizar(resposta_aprendida)
     if titulo_anuncio and not produtos_contexto:
         # Sem um registro que corresponda ao anúncio, não peça ao modelo para
         # adivinhar detalhes. A resposta segue o mesmo fluxo de outbox/envio.
-        return _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
+        return finalizar(_pedir_informacao_ao_operador(mensagem, titulo_anuncio))
     identificacao_produto = ", ".join(produto["nome"] for produto in produtos_contexto)
     identificacao_produto = identificacao_produto or "não identificado no catálogo"
     entrada = f"""
@@ -1196,6 +1347,11 @@ SERVIÇOS CADASTRADOS:
 IDENTIFICAÇÃO DO ESCOPO:
 Anúncio informado pelo Marketplace: {titulo_anuncio or "não informado"}
 Produto(s) relacionado(s) no banco: {identificacao_produto}
+
+HORÁRIO LOCAL DA LOJA:
+Data e hora em São Paulo: {agora.strftime("%Y-%m-%d %H:%M")}
+Situação: {"aberta" if _loja_aberta(agora) else "fechada"}
+Funcionamento: segunda a sexta, das 8h às 18h; sábado, das 8h às 12h.
 
 PRODUTO(S) DO ESCOPO DO ANÚNCIO (não ofereça produtos fora desta lista):
 {_catalogo_texto(produtos_contexto)}
@@ -1279,10 +1435,10 @@ ou confirmação do cliente.
             mensagem, produtos_contexto, modelo_informado=bool(pedidos),
         )
         resposta_final = resposta_direta or _resposta_fallback(mensagem, produtos, titulo_anuncio)
-        return (
+        return finalizar(
             _pedir_informacao_ao_operador(mensagem, titulo_anuncio)
             if resposta_final == RESPOSTA_SEM_CADASTRO else resposta_final
         )
     if len(texto) > 2000:
         texto = texto[:1997].rstrip() + "..."
-    return texto
+    return finalizar(texto)

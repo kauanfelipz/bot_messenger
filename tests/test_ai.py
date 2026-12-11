@@ -1,5 +1,7 @@
 import unittest
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from ai.assistant import (
     RESPOSTA_SOMENTE_VENDAS,
@@ -8,6 +10,8 @@ from ai.assistant import (
     _resposta_fora_do_escopo,
     _eh_proposta_de_troca,
     _resposta_agendamento_retirada,
+    _corrigir_oferta_retirada_fechada,
+    _ack_final_apos_despedida,
     gerar_resposta,
 )
 
@@ -90,6 +94,135 @@ class AITestCase(unittest.TestCase):
             "WhatsApp da loja",
             _resposta_agendamento_retirada("Quando posso buscar o aparelho?"),
         )
+
+    def test_pedir_retirada_depois_do_expediente_vai_para_whatsapp(self):
+        agora = datetime(2026, 12, 11, 23, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+        with (
+            patch("ai.assistant._agora_local", return_value=agora),
+            patch("ai.assistant.WHATSAPP_LOJA", "(31) 99999-0000"),
+        ):
+            resposta = gerar_resposta(
+                "Quero buscar o aparelho", titulo_anuncio="Pioneer 3UB",
+            )
+        self.assertIn("fora do horário", resposta)
+        self.assertIn("WhatsApp da loja (31) 99999-0000", resposta)
+
+    def test_reescreve_convite_de_retirada_gerado_com_loja_fechada(self):
+        agora = datetime(2026, 12, 11, 23, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+        with patch("ai.assistant.WHATSAPP_LOJA", ""):
+            resposta = _corrigir_oferta_retirada_fechada(
+                "O aparelho custa R$ 350,00. Quer retirar na loja hoje?", agora,
+            )
+        self.assertIn("O aparelho custa R$ 350,00", resposta)
+        self.assertIn("fora do horário", resposta)
+        self.assertIn("WhatsApp da loja", resposta)
+
+    def test_gerar_resposta_corrige_convite_de_retirada_fora_de_horario(self):
+        agora = datetime(2026, 12, 11, 23, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+
+        class Models:
+            def generate_content(self, **kwargs):
+                class Response:
+                    text = "O aparelho custa R$ 350,00. Quer retirar na loja hoje?"
+
+                return Response()
+
+        class Client:
+            models = Models()
+
+        produtos = [{
+            "id": 1,
+            "nome": "Pioneer DEH-3UB",
+            "categoria": "Som automotivo",
+            "descricao": "Aparelho de som",
+            "condicao": "usado",
+            "preco": 350,
+            "preco_minimo": 300,
+            "estoque": 1,
+            "garantia": None,
+            "pagamento": None,
+            "entrega": None,
+        }]
+        with (
+            patch("ai.assistant._agora_local", return_value=agora),
+            patch("ai.assistant.obter_catalogo", return_value=produtos),
+            patch("ai.assistant.obter_servicos", return_value=[]),
+            patch("ai.assistant.WHATSAPP_LOJA", ""),
+        ):
+            resposta = gerar_resposta(
+                "Tenho uma dúvida sobre o aparelho",
+                titulo_anuncio="Pioneer DEH-3UB",
+                cliente=Client(),
+            )
+
+        self.assertIn("O aparelho custa R$ 350,00", resposta)
+        self.assertIn("fora do horário", resposta)
+        self.assertIn("WhatsApp da loja", resposta)
+        self.assertNotIn("Quer retirar na loja", resposta)
+
+    def test_nao_repete_horario_ja_informado(self):
+        resposta_anterior = (
+            "Nosso horário de atendimento é de segunda a sexta, das 8h às 18h, "
+            "e aos sábados, das 8h às 12h."
+        )
+        historico = [{"role": "assistant", "text": resposta_anterior}]
+        resposta = gerar_resposta("Qual o horário da loja?", historico)
+        self.assertNotEqual(resposta, resposta_anterior)
+        self.assertIn("já está na mensagem acima", resposta)
+
+    def test_acknowledgment_apos_despedida_nao_precisa_de_resposta(self):
+        historico = [{
+            "role": "assistant",
+            "text": "Combinado, ficamos te aguardando às 15:30. Até já!",
+        }]
+        self.assertTrue(_ack_final_apos_despedida("👍", historico))
+        self.assertTrue(_ack_final_apos_despedida("Valeu, obrigado!", historico))
+        self.assertFalse(_ack_final_apos_despedida("Posso chegar às 16h?", historico))
+
+    def test_nao_ignora_resposta_se_ultima_mensagem_tinha_pergunta(self):
+        historico = [{
+            "role": "assistant",
+            "text": "Você gostaria de retirar na loja? Até já!",
+        }]
+        self.assertFalse(_ack_final_apos_despedida("👍", historico))
+
+    def test_historico_completo_chega_ao_prompt_do_modelo(self):
+        fake = FakeClient()
+        produtos = [{
+            "id": 1,
+            "nome": "Produto",
+            "categoria": "geral",
+            "descricao": "Descrição cadastrada",
+            "condicao": "novo",
+            "preco": 100,
+            "preco_minimo": 80,
+            "estoque": 2,
+            "garantia": None,
+            "pagamento": None,
+            "entrega": None,
+        }]
+        historico = [
+            item
+            for indice in range(15)
+            for item in (
+                {"role": "user", "text": f"Mensagem antiga {indice}"},
+                {"role": "assistant", "text": f"Resposta salva {indice}"},
+            )
+        ]
+        with (
+            patch("ai.assistant.obter_catalogo", return_value=produtos),
+            patch("ai.assistant.obter_servicos", return_value=[]),
+        ):
+            gerar_resposta(
+                "Pode me explicar o item?",
+                historico,
+                titulo_anuncio="Produto",
+                cliente=fake,
+            )
+
+        conteudo = fake.models.last_call["contents"]
+        self.assertIn("Mensagem antiga 0", conteudo)
+        self.assertIn("Resposta salva 14", conteudo)
 
     def test_combinacao_de_retirada_considera_historico(self):
         historico = [{"role": "user", "text": "Quero retirar na loja"}]

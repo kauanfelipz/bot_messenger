@@ -104,6 +104,14 @@ class DatabaseTestCase(unittest.TestCase):
         self.assertTrue(database.atualizar_modo_atendimento(conversa_id, "humano", "operador"))
         self.assertFalse(database.conversa_pode_automatizar(conversa_id))
 
+    def test_edicao_de_estoque_rejeita_saldo_desatualizado(self):
+        _, produto_id = self.criar_contexto()
+        self.assertTrue(database.atualizar_produto(produto_id, estoque=0))
+        with self.assertRaisesRegex(ValueError, "estoque mudou"):
+            database.atualizar_produto(produto_id, estoque=3, estoque_esperado=1)
+        self.assertTrue(database.atualizar_produto(produto_id, descricao="Descrição revisada", estoque_esperado=1))
+        self.assertEqual(database.obter_produto(produto_id)["estoque"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

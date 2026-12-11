@@ -1368,10 +1368,11 @@ def preparar_conversa_aberta(
     print(f"Anúncio relacionado: {titulo_anuncio or 'não identificado'}")
     print(f"Conversa local: {conversa_id}")
 
-    mensagens_iniciais = (
-        ler_mensagens_recentes_visiveis(pagina)
-        if somente_ultima and not ATENDER_AUDIO_MESSENGER else ler_mensagens_visiveis(pagina)
-    )
+    # Lê todo o histórico que o Messenger já deixou carregado no DOM para
+    # alimentar o contexto local. A seleção de pendências abaixo continua
+    # processando somente a mensagem mais recente sem resposta; não fazemos
+    # scroll para carregar conversas antigas.
+    mensagens_iniciais = ler_mensagens_visiveis(pagina)
     pagina.wait_for_timeout(ATRASO_APOS_LEITURA_MS)
     processamento_ok = processar_mensagens_iniciais(
         pagina,
